@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <string>
 
 #include "core/build_check.h"
 
@@ -23,7 +24,20 @@ int Fail(const char* text) {
 }
 }  // namespace
 
-int wmain() {
+// "Project8Dolly.exe do <command>" sends one command to a loaded Dolly and prints the reply.
+int Send(int argc, wchar_t** argv) {
+  std::string line;
+  for (int i = 2; i < argc; ++i) line += std::string(i > 2 ? " " : "") + std::filesystem::path(argv[i]).string();
+  std::string reply(1 << 20, '\0');
+  DWORD got = 0;
+  if (!CallNamedPipeW(L"\\\\.\\pipe\\Project8Dolly", line.data(), static_cast<DWORD>(line.size()), reply.data(), static_cast<DWORD>(reply.size()), &got, 5000))
+    return Fail("Dolly is not loaded in the game.");
+  std::fwrite(reply.data(), 1, got, stdout);
+  return reply.rfind("error", 0) == 0;
+}
+
+int wmain(int argc, wchar_t** argv) {
+  if (argc > 2 && !_wcsicmp(argv[1], L"do")) return Send(argc, argv);
   wchar_t self[MAX_PATH];
   GetModuleFileNameW(nullptr, self, MAX_PATH);
   const std::wstring dll = std::filesystem::path(self).replace_filename(L"dolly.dll").wstring();

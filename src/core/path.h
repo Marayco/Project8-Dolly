@@ -1,0 +1,62 @@
+#pragma once
+// The camera timeline: keys, easing and the smooth path through them. No game code, so it can be tested alone.
+#include <string>
+#include <vector>
+
+#include "core/math.h"
+
+namespace dolly {
+struct Quat {
+  float x = 0, y = 0, z = 0, w = 1;
+};
+Quat ToQuat(const Basis& b);
+Basis ToBasis(Quat q);
+Quat Slerp(Quat a, Quat b, float t);
+
+enum class Ease { Smooth, Linear, In, Out, InOut, Hold };  // how the camera leaves a key
+enum class Aim { Free, LookAt };
+enum class Frame { World, Follow };  // Follow: positions are offsets from the skater
+
+struct Key {
+  double time = 0;  // seconds on the take
+  Vec3 position;
+  Angles angles;    // roll adds up past a full turn
+  float fov = 60;
+  Ease ease = Ease::Smooth;
+};
+struct Sample {
+  Vec3 position;
+  Basis basis;
+  float fov = 60;
+};
+
+class Path {
+ public:
+  Aim aim = Aim::Free;
+  Frame frame = Frame::World;
+  Vec3 look_offset{0, 40, 0};  // inches above the skater's origin
+
+  const std::vector<Key>& keys() const { return keys_; }
+  // Puts a key at its time, replacing one within a hundredth of a second. Returns its index.
+  int Set(const Key& key);
+  bool Remove(int index);
+  bool Move(int index, double time);  // false when that would land on another key
+  bool Edit(int index, const Key& key);
+  void Clear();
+  bool Evaluate(double time, Vec3 skater, Sample& out) const;  // false without keys
+
+  bool Undo();
+  bool Redo();
+
+  std::string Save() const;
+  bool Load(const std::string& text, std::string& problem);  // leaves the path alone when it fails
+
+ private:
+  struct State {
+    std::vector<Key> keys;
+  };
+  void Remember();
+  std::vector<Key> keys_;
+  std::vector<State> undo_, redo_;
+};
+}  // namespace dolly

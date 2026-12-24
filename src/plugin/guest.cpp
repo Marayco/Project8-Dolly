@@ -86,6 +86,56 @@ bool ReadFloat(std::uint32_t address, float& out) {
   return true;
 }
 
+bool Write(std::uint32_t address, const void* in, std::size_t size) {
+  std::uint8_t* base = g_base;
+  return base && address && CopyGuarded(base + address, in, size);
+}
+
+bool WriteU32(std::uint32_t address, std::uint32_t value) {
+  value = _byteswap_ulong(value);
+  return Write(address, &value, sizeof value);
+}
+
+bool WriteFloat(std::uint32_t address, float value) {
+  std::uint32_t raw;
+  std::memcpy(&raw, &value, sizeof raw);
+  return WriteU32(address, raw);
+}
+
+bool ReadFloats(std::uint32_t address, float* out, int count) {
+  if (!Read(address, out, sizeof(float) * count)) return false;
+  auto* raw = reinterpret_cast<std::uint32_t*>(out);
+  for (int i = 0; i < count; ++i) raw[i] = _byteswap_ulong(raw[i]);
+  return true;
+}
+
+bool WriteFloats(std::uint32_t address, const float* in, int count) {
+  std::vector<std::uint32_t> raw(count);
+  std::memcpy(raw.data(), in, sizeof(float) * count);
+  for (auto& v : raw) v = _byteswap_ulong(v);
+  return Write(address, raw.data(), sizeof(float) * count);
+}
+
+Result Call(PPCContext& ctx, std::uint32_t function, std::initializer_list<std::uint32_t> args, double f1) {
+  const Func target = Find(function);
+  if (!target) return {};
+  const PPCContext saved = ctx;
+  // A frame of our own below the interrupted one, with the back chain the ABI asks for.
+  const auto stack = static_cast<std::uint32_t>(ctx.r1), frame = (stack - 0x100) & ~15u;
+  WriteU32(frame, stack);
+  ctx.r1 = frame;
+  ctx.lr = 0xBCBCBCBC;
+  int n = 3;
+  for (std::uint32_t a : args) ctx.Gpr(n++) = a;
+  ctx.f[1] = f1;
+  target(ctx, g_base);
+  const Result result{static_cast<std::uint32_t>(ctx.r3), ctx.f[1]};
+  const auto fpscr = ctx.fpscr;  // mirrors the host's rounding state, which the call may have changed
+  ctx = saved;
+  ctx.fpscr = fpscr;
+  return result;
+}
+
 std::vector<Command> ScriptCommands() {
   std::vector<Command> list;
   for (std::uint32_t at = kScriptTable; list.size() < 4096; at += 8) {
