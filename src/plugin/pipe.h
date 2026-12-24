@@ -6,4 +6,5 @@
 namespace dolly::pipe {
 using Handler = std::function<std::string(const std::string&)>;
 void Start(Handler handler);
+void Stop();  // Waits until no command is running. Not from inside a handler.
 }  // namespace dolly::pipe

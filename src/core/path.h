@@ -30,19 +30,23 @@ struct Sample {
   float fov = 60;
 };
 
-class Path {
- public:
+struct Rules {
   Aim aim = Aim::Free;
   Frame frame = Frame::World;
-  Vec3 look_offset{0, 40, 0};  // inches above the skater's origin
+  Vec3 look_offset{0, 1, 0};  // metres above the skater's origin
+};
 
-  const std::vector<Key>& keys() const { return keys_; }
+class Path {
+ public:
+  const Rules& rules() const { return state_.rules; }
+  const std::vector<Key>& keys() const { return state_.keys; }
   // Puts a key at its time, replacing one within a hundredth of a second. Returns its index.
   int Set(const Key& key);
   bool Remove(int index);
   bool Move(int index, double time);  // false when that would land on another key
   bool Edit(int index, const Key& key);
   void Clear();
+  void Change(const Rules& rules, std::vector<Key> keys);  // both at once, as one step to undo
   bool Evaluate(double time, Vec3 skater, Sample& out) const;  // false without keys
 
   bool Undo();
@@ -53,10 +57,11 @@ class Path {
 
  private:
   struct State {
+    Rules rules;
     std::vector<Key> keys;
   };
   void Remember();
-  std::vector<Key> keys_;
+  State state_;
   std::vector<State> undo_, redo_;
 };
 }  // namespace dolly

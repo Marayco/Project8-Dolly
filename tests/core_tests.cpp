@@ -1,7 +1,8 @@
 #include <cstdio>
-#include <cstdlib>
+#include <cstring>
 
 #include "core/path.h"
+#include "core/take.h"
 
 using namespace dolly;
 static int g_failed = 0;
@@ -62,7 +63,7 @@ int main() {
 
   // Follow and look-at.
   Path f;
-  f.frame = Frame::Follow, f.aim = Aim::LookAt, f.look_offset = {};
+  f.Change({Aim::LookAt, Frame::Follow, {}}, {});
   f.Set(K(0, {0, 0, 100}));
   f.Evaluate(0, {500, 7, 9}, s), CHECK(Near(s.position, Vec3{500, 7, 109}) && Near(s.basis.back * -1.f, Vec3{0, 0, -1}));
 
@@ -79,6 +80,38 @@ int main() {
   CHECK(!loaded.Load("hello", problem) && !problem.empty() && loaded.Save() == good);
   CHECK(!loaded.Load("project8-dolly-path 1\nkey 0 0 0 0 0 0 0 60 smooth\nkey 0 0 0 0 0 0 0 60 smooth\n", problem) && loaded.Save() == good);
   CHECK(!loaded.Load("project8-dolly-path 1\nkey 0 nonsense\n", problem) && loaded.Save() == good);
+
+  // Takes: exact at recorded frames, blended between, the same every time, and safe against bad files.
+  Take take;
+  Pose pose, back;
+  CHECK(!take.At(0, back) && !take.Add(0, pose));
+  pose.parts.resize(3);
+  take.skeleton = 77;
+  for (int i = 0; i < 100; ++i) {
+    for (int k = 0; k < 12; ++k) pose.parts[0].m[k] = i * 1.5f + k, pose.parts[2].m[k] = i * -0.25f + k;
+    pose.eye = {i * 2.f, 0, 0};
+    pose.view = ToBasis(Angles{i * 0.05f, 0, 0});
+    pose.fov = 60 + i * 0.1f;
+    CHECK(take.Add(i / 60.0, pose));
+  }
+  CHECK(!take.Add(1.0, pose) && take.frames() == 100 && Near(static_cast<float>(take.length()), 1.65f));
+  CHECK(take.At(take.time(40), back) && back.parts[0].m[3] == 63.f && back.parts[2].m[0] == -10.f && back.eye.x == 80.f);
+  CHECK(take.At(40.5 / 60, back) && Near(back.parts[0].m[0], 60.75f) && Near(ToAngles(back.view).yaw, 2.025f));
+  CHECK(take.At(-1, back) && back.parts[0].m[0] == 0.f && take.At(50, back) && back.parts[0].m[0] == 148.5f);
+  pose.parts.resize(4), CHECK(!take.Add(9, pose));
+  const auto file = std::filesystem::temp_directory_path() / "dolly_tests.take";
+  Take other;
+  CHECK(take.Save(file, problem) && other.Load(file, problem) && other.frames() == 100 && other.skeleton == 77);
+  for (int run = 0; run < 10; ++run)
+    for (double t = 0; t < 1.7; t += 0.0071) {
+      Pose a, b;
+      take.At(t, a), other.At(t, b);
+      CHECK(!std::memcmp(a.parts.data(), b.parts.data(), 3 * sizeof(Matrix)) && a.fov == b.fov);
+    }
+  std::filesystem::resize_file(file, std::filesystem::file_size(file) - 4);
+  CHECK(!other.Load(file, problem) && !problem.empty() && other.frames() == 100);
+  CHECK(!other.Load(file.parent_path() / "no such file", problem) && other.frames() == 100);
+  std::filesystem::remove(file);
 
   std::printf(g_failed ? "%d failed\n" : "all passed\n", g_failed);
   return g_failed != 0;

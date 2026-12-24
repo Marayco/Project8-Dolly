@@ -86,77 +86,82 @@ Quat Slerp(Quat a, Quat b, float t) {
 }
 
 void Path::Remember() {
-  undo_.push_back({keys_});
+  undo_.push_back(state_);
   if (undo_.size() > kMaxUndo) undo_.erase(undo_.begin());
   redo_.clear();
 }
 
 int Path::Set(const Key& key) {
   Remember();
-  auto at = std::find_if(keys_.begin(), keys_.end(), [&](const Key& k) { return std::fabs(k.time - key.time) < kSameKey; });
-  if (at != keys_.end()) {
+  auto at = std::find_if(state_.keys.begin(), state_.keys.end(), [&](const Key& k) { return std::fabs(k.time - key.time) < kSameKey; });
+  if (at != state_.keys.end()) {
     *at = key;
   } else {
-    at = std::upper_bound(keys_.begin(), keys_.end(), key.time, [](double t, const Key& k) { return t < k.time; });
-    at = keys_.insert(at, key);
+    at = std::upper_bound(state_.keys.begin(), state_.keys.end(), key.time, [](double t, const Key& k) { return t < k.time; });
+    at = state_.keys.insert(at, key);
   }
-  return static_cast<int>(at - keys_.begin());
+  return static_cast<int>(at - state_.keys.begin());
 }
 
 bool Path::Remove(int index) {
-  if (index < 0 || index >= static_cast<int>(keys_.size())) return false;
+  if (index < 0 || index >= static_cast<int>(state_.keys.size())) return false;
   Remember();
-  keys_.erase(keys_.begin() + index);
+  state_.keys.erase(state_.keys.begin() + index);
   return true;
 }
 
 bool Path::Move(int index, double time) {
-  if (index < 0 || index >= static_cast<int>(keys_.size())) return false;
-  for (int i = 0; i < static_cast<int>(keys_.size()); ++i)
-    if (i != index && std::fabs(keys_[i].time - time) < kSameKey) return false;
+  if (index < 0 || index >= static_cast<int>(state_.keys.size())) return false;
+  for (int i = 0; i < static_cast<int>(state_.keys.size()); ++i)
+    if (i != index && std::fabs(state_.keys[i].time - time) < kSameKey) return false;
   Remember();
-  keys_[index].time = time;
-  std::sort(keys_.begin(), keys_.end(), [](const Key& a, const Key& b) { return a.time < b.time; });
+  state_.keys[index].time = time;
+  std::sort(state_.keys.begin(), state_.keys.end(), [](const Key& a, const Key& b) { return a.time < b.time; });
   return true;
 }
 
 bool Path::Edit(int index, const Key& key) {
-  if (index < 0 || index >= static_cast<int>(keys_.size())) return false;
+  if (index < 0 || index >= static_cast<int>(state_.keys.size())) return false;
   Remember();
-  const double time = keys_[index].time;
-  keys_[index] = key;
-  keys_[index].time = time;
+  const double time = state_.keys[index].time;
+  state_.keys[index] = key;
+  state_.keys[index].time = time;
   return true;
+}
+
+void Path::Change(const Rules& rules, std::vector<Key> keys) {
+  Remember();
+  state_ = {rules, std::move(keys)};
 }
 
 void Path::Clear() {
   Remember();
-  keys_.clear();
+  state_.keys.clear();
 }
 
 bool Path::Undo() {
   if (undo_.empty()) return false;
-  redo_.push_back({keys_});
-  keys_ = std::move(undo_.back().keys);
+  redo_.push_back(state_);
+  state_ = std::move(undo_.back());
   undo_.pop_back();
   return true;
 }
 
 bool Path::Redo() {
   if (redo_.empty()) return false;
-  undo_.push_back({keys_});
-  keys_ = std::move(redo_.back().keys);
+  undo_.push_back(state_);
+  state_ = std::move(redo_.back());
   redo_.pop_back();
   return true;
 }
 
 bool Path::Evaluate(double time, Vec3 skater, Sample& out) const {
-  if (keys_.empty()) return false;
-  const int last = static_cast<int>(keys_.size()) - 1;
+  if (state_.keys.empty()) return false;
+  const int last = static_cast<int>(state_.keys.size()) - 1;
   int i = 0;
-  while (i < last && keys_[i + 1].time <= time) ++i;
+  while (i < last && state_.keys[i + 1].time <= time) ++i;
   const int j = std::min(i + 1, last);
-  const Key &b = keys_[i], &c = keys_[j], &a = keys_[std::max(i - 1, 0)], &d = keys_[std::min(j + 1, last)];
+  const Key &b = state_.keys[i], &c = state_.keys[j], &a = state_.keys[std::max(i - 1, 0)], &d = state_.keys[std::min(j + 1, last)];
   float t = 0;
   if (j > i && time > b.time) t = Eased(b.ease, static_cast<float>((time - b.time) / (c.time - b.time)));
   const auto along = [&](auto member) {
@@ -165,12 +170,12 @@ bool Path::Evaluate(double time, Vec3 skater, Sample& out) const {
     return Curve(member(a), member(b), member(c), member(d), a.time, b.time, c.time, d.time, t, false);
   };
   out.position = {along([](const Key& k) { return k.position.x; }), along([](const Key& k) { return k.position.y; }), along([](const Key& k) { return k.position.z; })};
-  if (frame == Frame::Follow) out.position = out.position + skater;
+  if (state_.rules.frame == Frame::Follow) out.position = out.position + skater;
   out.fov = t <= 0 ? b.fov : b.ease == Ease::Linear ? b.fov + (c.fov - b.fov) * t : Curve(a.fov, b.fov, c.fov, d.fov, a.time, b.time, c.time, d.time, t, true);
   const float roll = b.angles.roll + (c.angles.roll - b.angles.roll) * (b.ease == Ease::Smooth ? t * t * (3 - 2 * t) : t);
   Angles look;
-  if (aim == Aim::LookAt) {
-    const Vec3 to = skater + look_offset - out.position;
+  if (state_.rules.aim == Aim::LookAt) {
+    const Vec3 to = skater + state_.rules.look_offset - out.position;
     const float n = Length(to);
     if (n > 0.01f) {
       look.yaw = std::atan2(-to.x, -to.z);
@@ -194,9 +199,9 @@ std::string Path::Save() const {
   std::ostringstream out;
   out.precision(9);
   out << "project8-dolly-path 1\n";
-  out << "aim " << (aim == Aim::LookAt ? "lookat" : "free") << "\nframe " << (frame == Frame::Follow ? "follow" : "world") << '\n';
-  out << "look " << look_offset.x << ' ' << look_offset.y << ' ' << look_offset.z << '\n';
-  for (const Key& k : keys_)
+  out << "aim " << (state_.rules.aim == Aim::LookAt ? "lookat" : "free") << "\nframe " << (state_.rules.frame == Frame::Follow ? "follow" : "world") << '\n';
+  out << "look " << state_.rules.look_offset.x << ' ' << state_.rules.look_offset.y << ' ' << state_.rules.look_offset.z << '\n';
+  for (const Key& k : state_.keys)
     out << "key " << k.time << ' ' << k.position.x << ' ' << k.position.y << ' ' << k.position.z << ' ' << k.angles.yaw << ' ' << k.angles.pitch << ' '
         << k.angles.roll << ' ' << k.fov << ' ' << kEaseNames[static_cast<int>(k.ease)] << '\n';
   return out.str();
@@ -218,20 +223,20 @@ bool Path::Load(const std::string& text, std::string& problem) {
     bool ok = true;
     if (word == "aim") {
       ok = static_cast<bool>(row >> word) && (word == "lookat" || word == "free");
-      next.aim = word == "lookat" ? Aim::LookAt : Aim::Free;
+      next.state_.rules.aim = word == "lookat" ? Aim::LookAt : Aim::Free;
     } else if (word == "frame") {
       ok = static_cast<bool>(row >> word) && (word == "follow" || word == "world");
-      next.frame = word == "follow" ? Frame::Follow : Frame::World;
+      next.state_.rules.frame = word == "follow" ? Frame::Follow : Frame::World;
     } else if (word == "look") {
-      ok = static_cast<bool>(row >> next.look_offset.x >> next.look_offset.y >> next.look_offset.z);
+      ok = static_cast<bool>(row >> next.state_.rules.look_offset.x >> next.state_.rules.look_offset.y >> next.state_.rules.look_offset.z);
     } else if (word == "key") {
       Key k;
       ok = static_cast<bool>(row >> k.time >> k.position.x >> k.position.y >> k.position.z >> k.angles.yaw >> k.angles.pitch >> k.angles.roll >> k.fov >> word);
       const auto* name = std::find(std::begin(kEaseNames), std::end(kEaseNames), word);
-      ok = ok && name != std::end(kEaseNames) && k.fov > 1 && k.fov < 170 && std::isfinite(k.time) && (next.keys_.empty() || k.time > next.keys_.back().time);
+      ok = ok && name != std::end(kEaseNames) && k.fov > 1 && k.fov < 170 && std::isfinite(k.time) && (next.state_.keys.empty() || k.time > next.state_.keys.back().time);
       if (ok) {
         k.ease = static_cast<Ease>(name - std::begin(kEaseNames));
-        next.keys_.push_back(k);
+        next.state_.keys.push_back(k);
       }
     } else {
       ok = false;
@@ -242,10 +247,7 @@ bool Path::Load(const std::string& text, std::string& problem) {
     }
   }
   Remember();
-  keys_ = std::move(next.keys_);
-  aim = next.aim;
-  frame = next.frame;
-  look_offset = next.look_offset;
+  state_ = std::move(next.state_);
   return true;
 }
 }  // namespace dolly
