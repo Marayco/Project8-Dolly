@@ -10,12 +10,16 @@
 #include <string>
 #include <vector>
 
+#include <windows.h>
+#undef DrawText
+
 #include "imgui.h"
 #include "plugin/camera.h"
 #include "plugin/director.h"
 #include "plugin/effects.h"
 #include "plugin/exporter.h"
 #include "plugin/looks.h"
+#include "plugin/quality.h"
 #include "ui/art.h"
 #include "ui/menu.h"
 #include "ui/style.h"
@@ -49,6 +53,12 @@ const Settings& Get() { return g_settings; }
 Status Now() { return g_now; }
 int Pictures() { return g_status.frames ? 630 : 0; }
 }  // namespace dolly::exporter
+namespace dolly::quality {
+static Quality g_quality = kPreset[2].quality;
+const Quality& Get() { return g_quality; }
+bool NeedsRestart() { return true; }
+bool ShadowsStuck() { return false; }
+}  // namespace dolly::quality
 namespace dolly::effects {
 bool DepthSeen() { return true; }
 }  // namespace dolly::effects
@@ -158,6 +168,7 @@ int main(int argc, char** argv) {
   if (has("exporting")) dolly::exporter::g_now = {true, 214, 630, 48.4, "", ""};
   if (has("palette")) dolly::ui::Do(stage, "palette");
   if (has("say")) dolly::ui::Say("Dolly is ready. Press [@free-camera] to fly the camera");
+  if (has("kept")) g_status.recording = true, g_status.playing = false, dolly::ui::Frame(stage), g_status.recording = false, dolly::ui::Frame(stage), Sleep(400);
   const auto click = [&](float x, float y, int frame) {
     if (frame == 0) io.AddMousePosEvent(x * g, y * g);
     if (frame == 2) io.AddMouseButtonEvent(0, true);

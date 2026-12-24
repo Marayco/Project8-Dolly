@@ -24,6 +24,10 @@ struct Look {
   // Every number, by the name it is saved under. All colour is 0 when it changes nothing.
   float distance = 5;         // metres
   float aperture = 1.4f;      // f-number: small numbers blur more
+  float zone = 0;             // metres before and behind that stay sharp as well
+  float front = 1, back = 1;  // how much of the blur what is nearer and what is further away get
+  float shape = 0;            // of the blurred lights: 0 round, 1 six blades, 2 tall, 3 a ring
+  float lights = 0;           // makes bright spots stand out in the blur
   float exposure = 0;         // stops
   float contrast = 0, saturation = 0, temperature = 0, tint = 0;
   float lift[4] = {}, gamma[4] = {}, gain[4] = {};  // red, green, blue, all

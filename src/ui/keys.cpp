@@ -176,7 +176,7 @@ void Palette(const Stage& s) {
     const char *id, *title;
   };
   static const Found more[] = {{"loop", "Loop the take"}, {"hud", "Show or hide the game's HUD"}, {"tab-camera", "Camera settings"}, {"tab-path", "Camera path settings"},
-                               {"look", "Turn the look on or off"}, {"tab-look", "Look: focus, colour and film"}, {"export", "Export a movie or pictures"},
+                               {"quality", "Picture quality"}, {"look", "Turn the look on or off"}, {"tab-look", "Look: focus, colour and film"}, {"export", "Export a movie or pictures"},
                                {"tab-world", "Sun, fog and who is there"}, {"clear-path", "Remove every key from the path"}};
   std::vector<Found> found;
   const std::string query = Lower(g_query);
@@ -205,7 +205,7 @@ void Palette(const Stage& s) {
   ImGui::Begin("palette", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBackground);
   ImDrawList* list = ImGui::GetWindowDrawList();
   list->AddRectFilled({0, 0}, screen, IM_COL32(0, 0, 0, 110));
-  for (int i = 0; i < 2; ++i) Paint(list, art::kPanel, at, {at.x + size.x, at.y + size.y}, IM_COL32(158, 180, 224, 240));
+  for (int i = 0; i < 2; ++i) Paint(list, art::kPanel, {at.x - 14 * g, at.y - 8 * g}, {at.x + size.x + 14 * g, at.y + size.y + 8 * g}, IM_COL32(158, 180, 224, 240));
   if (!g_palette_new && ImGui::IsMouseClicked(0) && !ImGui::IsMouseHoveringRect(at, {at.x + size.x, at.y + size.y}, false)) g_palette = false;
   ImGui::SetCursorScreenPos({at.x + edge, at.y + edge});
   ImGui::BeginChild("rows", {width - 2 * edge, size.y - 2 * edge}, 0, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);

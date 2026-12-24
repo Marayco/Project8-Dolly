@@ -14,7 +14,8 @@ struct Entry {
 };
 #define AT(member) offsetof(Look, member)
 const Entry kEntries[] = {
-    {{"distance", 0.3f, 200, 5}, AT(distance)}, {{"aperture", 0.1f, 22, 1.4f}, AT(aperture)}, {{"exposure", -4, 4, 0}, AT(exposure)}, {{"contrast", -1, 1, 0}, AT(contrast)},
+    {{"distance", 0.3f, 200, 5}, AT(distance)}, {{"aperture", 0.1f, 22, 1.4f}, AT(aperture)}, {{"focus.zone", 0, 50, 0}, AT(zone)}, {{"focus.front", 0, 2, 1}, AT(front)}, {{"focus.back", 0, 2, 1}, AT(back)},
+    {{"focus.shape", 0, 3, 0}, AT(shape)}, {{"focus.lights", 0, 1, 0}, AT(lights)}, {{"exposure", -4, 4, 0}, AT(exposure)}, {{"contrast", -1, 1, 0}, AT(contrast)},
     {{"saturation", -1, 1, 0}, AT(saturation)}, {{"temperature", -1, 1, 0}, AT(temperature)}, {{"tint", -1, 1, 0}, AT(tint)},
     {{"lift.red", -1, 1, 0}, AT(lift[0])}, {{"lift.green", -1, 1, 0}, AT(lift[1])}, {{"lift.blue", -1, 1, 0}, AT(lift[2])}, {{"lift.all", -1, 1, 0}, AT(lift[3])},
     {{"gamma.red", -1, 1, 0}, AT(gamma[0])}, {{"gamma.green", -1, 1, 0}, AT(gamma[1])}, {{"gamma.blue", -1, 1, 0}, AT(gamma[2])}, {{"gamma.all", -1, 1, 0}, AT(gamma[3])},
@@ -51,6 +52,7 @@ bool Look::Grades() const {
   Look plain;
   plain.world = world;
   plain.on = on, plain.focus = focus, plain.on_skater = on_skater, plain.distance = distance, plain.aperture = aperture;
+  plain.zone = zone, plain.front = front, plain.back = back, plain.shape = shape, plain.lights = lights;
   if (lut.empty() || lut_amount == 0) plain.lut = lut, plain.lut_amount = lut_amount;
   return !(plain == *this);
 }

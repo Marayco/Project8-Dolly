@@ -12,6 +12,7 @@ layout(push_constant) uniform Constants {
   vec4 gain;     // w: how much of the lookup table
   float lut_size, vignette, grain, bloom;
   float seed, bars, shoulder, aspect;  // bars: the shape of the film, or 0; shoulder: the brightest there is
+  float crisp;                         // sharpening
 } k;
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 colour;
@@ -21,8 +22,24 @@ float Noise(vec2 p, float seed) {
   q += dot(q, q.yzx + 33.33);
   return fract((q.x + q.y) * q.z);
 }
+vec3 Shown(ivec2 at) {
+  const vec3 c = texelFetch(picture, clamp(at, ivec2(0), textureSize(picture, 0) - 1), 0).rgb;
+  return k.balance.w > 0.5 ? c : FromLight(c);
+}
+// Stronger where the picture is soft and weaker where it already has an edge, so nothing gets a bright outline.
+vec3 Crisp(ivec2 at) {
+  const vec3 c = Shown(at), n = Shown(at + ivec2(0, -1)), s = Shown(at + ivec2(0, 1)), w = Shown(at + ivec2(-1, 0)), e = Shown(at + ivec2(1, 0));
+  const vec3 low = min(c, min(min(n, s), min(w, e))), high = max(c, max(max(n, s), max(w, e)));
+  const vec3 how = sqrt(clamp(min(low, 1.0 - high) / max(high, 1e-3), 0.0, 1.0));
+  const float weight = -how.g * mix(0.0, 0.2, k.crisp);
+  return clamp((c + (n + s + w + e) * weight) / (1.0 + 4.0 * weight), 0.0, 1.0);
+}
 void main() {
   vec3 c = textureLod(picture, uv, 0.0).rgb;
+  if (k.crisp > 0.0) {
+    c = Crisp(ivec2(gl_FragCoord.xy));
+    if (k.balance.w < 0.5) c = ToLight(c);
+  }
   const vec3 glowing = k.bloom > 0.0 ? textureLod(glow, uv, 0.0).rgb * k.bloom : vec3(0.0);
   if (k.balance.w > 0.5) c = ToLight(c);
   c = FromLight(c + glowing);

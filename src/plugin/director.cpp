@@ -96,6 +96,10 @@ std::string Describe() {
 Status Get() { return {g_recording, g_playing, g_paused, g_loop, g_use_path, g_playing && g_cinematic, g_clock, g_take.length(), g_take.frames(), g_rate, &g_path, g_note}; }
 
 std::filesystem::path Folder() {
+#ifdef DOLLY_DEV
+  // Tests keep away from the user's own files.
+  if (wchar_t other[MAX_PATH]; GetEnvironmentVariableW(L"DOLLY_FOLDER", other, MAX_PATH)) return other;
+#endif
   PWSTR base = nullptr;
   std::filesystem::path out;
   if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base))) out = std::filesystem::path(base) / L"Project8Dolly";

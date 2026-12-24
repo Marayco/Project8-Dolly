@@ -26,6 +26,8 @@ POINT g_before{};  // where it was on the screen before that
 bool g_taken[256] = {};  // keys whose first press Dolly took
 unsigned g_buttons = 0;  // mouse buttons whose press Dolly took
 std::atomic<int> g_inside{0};
+std::atomic<WNDPROC>* g_door = nullptr;
+WNDPROC g_entry = nullptr;
 std::atomic<int> g_pointer{0};
 
 std::uint8_t g_hotkeys[256] = {};
@@ -233,6 +235,15 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM w, LPARAM l) {
   return CallWindowProcW(g_original, window, message, w, l);
 }
 
+// Which program's code an address is, for the log.
+std::string Owner(WNDPROC code) {
+  HMODULE module = nullptr;
+  char name[MAX_PATH] = "";
+  if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<const char*>(code), &module)) GetModuleFileNameA(module, name, MAX_PATH);
+  const std::string path = name;
+  return path.empty() ? "unknown code" : path.substr(path.find_last_of('\\') + 1);
+}
+
 BOOL CALLBACK FindWindowOf(HWND window, LPARAM out) {
   DWORD pid = 0;
   GetWindowThreadProcessId(window, &pid);
@@ -243,23 +254,50 @@ BOOL CALLBACK FindWindowOf(HWND window, LPARAM out) {
 }
 }  // namespace
 
+// The window points at a few bytes that outlive Dolly and jump on through g_door[0]. Another program that takes the
+// window over afterwards keeps calling them, so they are never freed; leaving only sends them past Dolly.
+WNDPROC MakeDoor(WNDPROC to, std::atomic<WNDPROC>*& door) {
+  constexpr std::uint8_t kJump[] = {0xFF, 0x25, 0xFA, 0x0F, 0x00, 0x00};  // jmp [start of the next page]
+  auto* page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  if (!page) return nullptr;
+  std::copy(std::begin(kJump), std::end(kJump), page);
+  door = reinterpret_cast<std::atomic<WNDPROC>*>(page + 4096);
+  *door = to;
+  DWORD old;
+  if (!VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old)) return nullptr;
+  FlushInstructionCache(GetCurrentProcess(), page, 4096);
+  return reinterpret_cast<WNDPROC>(page);
+}
+
 bool Install() {
   if (g_original) return true;  // Dolly tries again while the game is starting
   EnumWindows(FindWindowOf, reinterpret_cast<LPARAM>(&g_window));
   g_wake = RegisterWindowMessageW(L"Project8Dolly.Mode");
   if (!g_window || !g_wake) return false;
   g_original = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(g_window, GWLP_WNDPROC));
-  return g_original && SetWindowLongPtrW(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(Procedure));
+  if (!g_entry) g_entry = MakeDoor(Procedure, g_door);
+  if (!g_original || !g_entry) return g_original = nullptr, false;
+  return SetWindowLongPtrW(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_entry)) != 0;
 }
 
-bool Remove() {
-  if (!g_window || !IsWindow(g_window)) return true;
-  if (reinterpret_cast<WNDPROC>(GetWindowLongPtrW(g_window, GWLP_WNDPROC)) != Procedure) return false;
-  SetWindowLongPtrW(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_original));
+#ifdef DOLLY_DEV
+// Stands in for another program that takes the window over after Dolly and never lets go.
+bool Cover() {
+  std::atomic<WNDPROC>* door = nullptr;
+  const WNDPROC cover = MakeDoor(reinterpret_cast<WNDPROC>(GetWindowLongPtrW(g_window, GWLP_WNDPROC)), door);
+  return cover && SetWindowLongPtrW(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(cover));
+}
+#endif
+
+std::string Remove() {
+  if (!g_window || !g_door || !IsWindow(g_window)) return "gone";
+  const auto top = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(g_window, GWLP_WNDPROC));
+  if (top == g_entry) SetWindowLongPtrW(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_original));
+  *g_door = g_original;
   SendMessageW(g_window, WM_NULL, 0, 0);
   while (g_inside) Sleep(10);  // moving the window by its title bar keeps a call open until the user lets go
   g_window = nullptr;
-  return true;
+  return top == g_entry ? "given back" : "passed on, " + Owner(top) + " came after Dolly";
 }
 
 void Set(const Mode& mode) {

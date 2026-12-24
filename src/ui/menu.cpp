@@ -15,6 +15,7 @@
 #include "plugin/effects.h"
 #include "plugin/exporter.h"
 #include "plugin/looks.h"
+#include "plugin/quality.h"
 #include "ui/keys.h"
 #include "ui/rows.h"
 #include "ui/style.h"
@@ -27,13 +28,16 @@ int g_key = -1;         // the chosen key
 double g_key_time = 0;  // and its time, which finds it again when the order changes
 int g_dragging = -1;
 double g_drag_time = 0;
-enum Tab { kCameraTab, kPathTab, kLookTab, kWorldTab, kFilesTab, kExportTab, kSettingsTab, kTabs };
+enum Tab { kCameraTab, kPathTab, kLookTab, kWorldTab, kQualityTab, kFilesTab, kExportTab, kSettingsTab, kTabs };
 int g_tab = kCameraTab;
 bool g_scrubbing = false, g_fresh = true;
 bool g_refresh = true;  // the lists of saved files
 std::vector<std::string> g_luts;
 bool g_name_it = false;  // the name of the take is about to be typed
 bool g_fly_after = false;  // the search was opened while flying
+std::string g_kept_name;  // the recording that was just saved, for its sign
+double g_kept_seconds = 0;
+ULONGLONG g_kept_since = 0, g_kept_until = 0;
 float g_up = 0;         // the bars have come in, 0 to 1
 float g_out = 0;        // the list has come in, 0 to 1
 
@@ -243,8 +247,18 @@ void LookList(const Stage& s) {
     if (p) Run(s, p == 1 ? "look skater 1" : "look skater 0");
   }
   if (look.focus) {
+    const auto share = [&](const char* label, const char* name, float v, float high, float usual) {
+      if (Slider(label, v, 0, high, usual, Format("%.0f%%", v * 100))) set(name, std::fabs(v - usual) < 0.02f * high ? usual : v);
+    };
     if (float v = look.distance; !look.on_skater && LogSlider("Distance", v, 0.3f, 200, 5, Metres(v))) set("distance", v);
     if (float v = look.aperture; LogSlider("Aperture", v, 0.2f, 22, 1.4f, Format(v < 10 ? "f/%.1f" : "f/%.0f", v))) set("aperture", v);
+    // Finer near nothing, where a hand's width matters.
+    if (float v = std::sqrt(look.zone); Slider("Sharp zone", v, 0, std::sqrt(20.f), 0, look.zone > 0 ? "\xC2\xB1 " + Metres(look.zone) : "Off")) set("focus.zone", v < 0.1f ? 0 : v * v);
+    share("Near blur", "focus.front", look.front, 2, 1);
+    share("Far blur", "focus.back", look.back, 2, 1);
+    const char* const shapes[] = {"Round", "Six blades", "Tall", "Ring"};
+    if (const int p = Stepper("Blur shape", shapes, 4, std::clamp(static_cast<int>(look.shape + 0.5f), 0, 3)); p >= 0) set("focus.shape", static_cast<float>(p));
+    share("Bright spots", "focus.lights", look.lights, 1, 0);
     NeedsDepth("Focus");
   }
   Section("COLOUR");
@@ -336,6 +350,49 @@ void WorldList(const Stage& s) {
   if (!(world == World{}) && Action("Back to the game's own world", kRust)) Run(s, "look reset world");
 }
 
+void QualityList(const Stage& s) {
+  const Quality& q = quality::Get();
+  const auto set = [&](const char* name, float v) { Run(s, Format("quality set %s %.4f", name, v)); };
+  Title("QUALITY");
+  const char* names[kPresets + 1];
+  for (int i = 0; i < kPresets; ++i) names[i] = kPreset[i].title;
+  names[kPresets] = "Your own";
+  const int now = PresetOf(q);
+  // What was set by hand is a place to start from, not one to step to.
+  if (int p = Stepper("Picture", names, kPresets + 1, now < 0 ? kPresets : now); p >= 0) {
+    if (p == kPresets) p = now == 0 ? kPresets - 1 : 0;
+    Run(s, std::string("quality preset ") + kPreset[p].id);
+  }
+  Hint(Format("The game runs at %.0f frames a second. Below 60, choose a smaller size.", std::min(ImGui::GetIO().Framerate, 999.f)).c_str());
+  Section("THE GAME'S PICTURE");
+  constexpr float sizes[] = {100, 125, 150, 175, 200};
+  const auto [w, h] = DrawnSize(static_cast<int>(Screen().x), static_cast<int>(Screen().y), q.size);
+  std::string size_names[5];
+  const char* size_words[5];
+  int size = 0;
+  for (int i = 0; i < 5; ++i) {
+    if (std::fabs(q.size - sizes[i]) < 1) size = i;
+    size_names[i] = i ? Format("%.0f%%", sizes[i]) : "Window";
+    size_words[i] = size_names[i].c_str();
+  }
+  if (const int p = Stepper("Drawn at", size_words, 5, size); p >= 0) set("size", sizes[p]);
+  if (size) Hint(Format("Drawn at %d x %d and made smaller, which smooths every edge.", w, h).c_str());
+  if (Switch("Sharp ground and walls", q.textures != 0, "On", "Off")) set("textures", q.textures != 0 ? 0.f : 1.f);
+  if (quality::NeedsRestart()) Hint("Changes when the game is next started.");
+  const char* const shadows[] = {"Game's own", "2x finer", "4x finer"};
+  if (const int p = Stepper("Shadows", shadows, 3, q.shadows > 3 ? 2 : q.shadows > 1 ? 1 : 0); p >= 0) set("shadows", p == 2 ? 4.f : p + 1.f);
+  if (quality::ShadowsStuck()) Hint("Changes when the game is next started.");
+  if (float v = q.detail; Slider("Detail far away", v, 1, 8, 1, v < 1.05f ? "Game's own" : Format("%.1fx", v))) set("detail", v < 1.1f ? 1 : v);
+  Section("ADDED BY DOLLY");
+  const auto part = [&](const char* label, const char* name, float v) {
+    if (Slider(label, v, 0, 1, 0, v < 0.005f ? "Off" : Format("%.0f", v * 100))) set(name, v < 0.015f ? 0 : v);
+  };
+  part("Shade in corners", "shade", q.shade);
+  if (q.shade > 0) NeedsDepth("Shade in corners");
+  part("Sharpening", "crisp", q.crisp);
+  Hint("This stays on while you skate, with Dolly closed too.");
+}
+
 // Saving and opening, for takes and for paths. Nothing is replaced or lost without a second click.
 struct Shelf {
   const char *word, *folder, *title;
@@ -355,10 +412,34 @@ bool Unsaved(const director::Status& d, const Shelf& f) {
   if (&f == &g_paths) return !d.path->keys().empty() && d.path->Save() != g_kept_path;
   return !(looks::Get() == Look{}) && looks::Get().Save() != g_kept_look;
 }
+// Undo can bring back the path or the look from before another was opened. Then it is not that other file's any more, and
+// saving must not write it there.
+struct Opened {
+  const Shelf* shelf;
+  std::string text, name, kept;
+};
+std::vector<Opened> g_opened_files;
+std::string TextOf(const Shelf& f) { return &f == &g_paths ? director::Get().path->Save() : &f == &g_looks ? looks::Get().Save() : ""; }
+void Remember(const Shelf& f) {
+  if (&f != &g_takes) g_opened_files.push_back({&f, TextOf(f), f.open, &f == &g_paths ? g_kept_path : g_kept_look});
+}
 void Kept(const director::Status& d, const Shelf& f) {
   if (&f == &g_takes) g_kept_frames = d.frames, g_kept_length = d.length;
-  else if (&f == &g_paths) g_kept_path = d.path->Save();
-  else g_kept_look = looks::Get().Save();
+  else (&f == &g_paths ? g_kept_path : g_kept_look) = TextOf(f);
+  Remember(f);
+}
+std::string FreeName(Shelf& f) {
+  f.names = director::Names(f.folder);
+  for (int i = 1;; ++i)
+    if (const std::string next = std::string(f.word) + " " + std::to_string(i); std::none_of(f.names.begin(), f.names.end(), [&](const std::string& n) { return !_stricmp(n.c_str(), next.c_str()); })) return next;
+}
+bool SaveAs(const Stage& s, Shelf& f, const std::string& name) {
+  if (!Run(s, std::string(f.word) + " save " + name)) return false;
+  std::snprintf(f.name, sizeof f.name, "%s", name.c_str());
+  f.open = name;
+  f.asked = -2;
+  Kept(director::Get(), f);
+  return g_refresh = true;
 }
 // Saves whatever is not safe yet. A take is always new, so it gets a new name; the others go back to the file they came from.
 void SaveAll(const Stage& s) {
@@ -367,16 +448,8 @@ void SaveAll(const Stage& s) {
   std::vector<std::string> saved;
   for (Shelf* f : {&g_takes, &g_paths, &g_looks}) {
     if (!Unsaved(d, *f)) continue;
-    f->names = director::Names(f->folder);
-    std::string name = f == &g_takes ? "" : f->open;
-    for (int i = 1; name.empty(); ++i)
-      if (const std::string next = std::string(f->word) + " " + std::to_string(i); std::none_of(f->names.begin(), f->names.end(), [&](const std::string& n) { return !_stricmp(n.c_str(), next.c_str()); })) name = next;
-    if (!Run(s, std::string(f->word) + " save " + name)) return;
-    std::snprintf(f->name, sizeof f->name, "%s", name.c_str());
-    f->open = name;
-    f->asked = -2;
-    Kept(d, *f);
-    g_refresh = true;
+    const std::string name = f == &g_takes || f->open.empty() ? FreeName(*f) : f->open;
+    if (!SaveAs(s, *f, name)) return;
     saved.push_back(name);
   }
   std::string all;
@@ -384,16 +457,15 @@ void SaveAll(const Stage& s) {
   Say(!all.empty() ? all + "." : d.frames || !d.path->keys().empty() ? "Everything is saved already." : "There is nothing to save yet.");
 }
 
-// Undo can bring back the path from before another was opened. Then it is not that other file's path any more.
-struct PathName {
-  std::string path, name;
-};
-std::vector<PathName> g_path_names;
-void StepPath(const Stage& s, bool back) {
-  if (!Run(s, back ? "path undo" : "path redo") || g_path_names.empty()) return;
-  const std::string now = director::Get().path->Save();
-  for (auto p = g_path_names.rbegin(); p != g_path_names.rend(); ++p)
-    if (p->path == now) return static_cast<void>(g_paths.open = p->name);
+void StepBack(const Stage& s, bool back) {
+  const std::string path = TextOf(g_paths), look = TextOf(g_looks);
+  if (!Run(s, back ? "undo" : "redo")) return;
+  for (Shelf* f : {&g_paths, &g_looks}) {
+    const std::string now = TextOf(*f);
+    if (now == (f == &g_paths ? path : look)) continue;
+    const auto o = std::find_if(g_opened_files.rbegin(), g_opened_files.rend(), [&](const Opened& o) { return o.shelf == f && o.text == now; });
+    if (o != g_opened_files.rend()) f->open = o->name, (f == &g_paths ? g_kept_path : g_kept_look) = o->kept;
+  }
 }
 
 void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_save) {
@@ -455,16 +527,16 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
         ask(i);
       } else if (asked && !sure) {
       } else if (&f == &g_paths) {
-        const PathName before{d.path->Save(), f.open};
+        const Opened before{&f, TextOf(f), f.open, g_kept_path};
         if (Run(s, "path load " + f.names[i])) {
+          g_opened_files.push_back(before);
           std::snprintf(f.name, sizeof f.name, "%s", f.names[i].c_str());
           f.open = f.names[i];
           g_key = -1;
           Kept(director::Get(), f);
-          g_path_names.push_back(before);
-          g_path_names.push_back({director::Get().path->Save(), f.open});
         }
-      } else if (f.asked = -2, (!take || !d.playing || Run(s, "play 0")) && Run(s, std::string(f.word) + " load " + f.names[i])) {
+      } else if (const Opened before{&f, TextOf(f), f.open, g_kept_look}; f.asked = -2, (!take || !d.playing || Run(s, "play 0")) && Run(s, std::string(f.word) + " load " + f.names[i])) {
+        if (!take) g_opened_files.push_back(before);
         std::snprintf(f.name, sizeof f.name, "%s", f.names[i].c_str());
         f.open = f.names[i];
         if (take) g_key = -1;
@@ -531,7 +603,7 @@ void List(const Stage& s, float top, float bottom) {
   ImDrawList* list = ImGui::GetWindowDrawList();
   const ImVec2 at = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
   // Twice, because the picture itself lets a lot through.
-  for (int i = 0; i < 2; ++i) Paint(list, art::kPanel, {at.x, at.y + 44 * g}, {at.x + width + 2 * edge, at.y + size.y}, IM_COL32(158, 180, 224, 236));
+  for (int i = 0; i < 2; ++i) Paint(list, art::kPanel, {at.x - 16 * g, at.y + 40 * g}, {at.x + width + 2 * edge + 22 * g, at.y + size.y}, IM_COL32(158, 180, 224, 236));
   ImGui::SetCursorPos({edge, ImGui::GetCursorPosY()});
   ImGui::BeginGroup();
   ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
@@ -544,6 +616,7 @@ void List(const Stage& s, float top, float bottom) {
   if (g_tab == kPathTab) PathList(s, d);
   if (g_tab == kLookTab) LookList(s);
   if (g_tab == kWorldTab) WorldList(s);
+  if (g_tab == kQualityTab) QualityList(s);
   if (g_tab == kFilesTab) FilesList(s, d);
   if (g_tab == kExportTab) ExportList(s, d);
   if (g_tab == kSettingsTab) KeysList();
@@ -568,7 +641,7 @@ float Tabs(const Stage& s, const director::Status& d) {
   list->AddRectFilled({0, top}, {wide, top + line}, kRed);
   list->AddRectFilled({0, top + line}, {wide, top + line + height}, kNight);
   list->AddRectFilled({0, top + line + height}, {wide, top + 2 * line + height}, kRed);
-  const char* const names[kTabs] = {"CAMERA", "PATH", "LOOK", "WORLD", "FILES", "EXPORT", "SETTINGS"};
+  const char* const names[kTabs] = {"CAMERA", "PATH", "LOOK", "WORLD", "QUALITY", "FILES", "EXPORT", "SETTINGS"};
   constexpr float pad = 31;
   float x = (kMargin + kInset - pad) * g;
   for (int i = 0; i < kTabs; ++i) {
@@ -699,7 +772,7 @@ void Transport(const Stage& s, const director::Status& d, ImDrawList* list, floa
   for (int i = 2; i >= 0; --i) {
     const std::string caps = Caps(does[i]);
     right -= (caps.empty() ? 0 : Keys(list, 0, 0, 18 * g, caps, true) + 9 * g) + Width(25 * g, names[i], g) + 36 * g;
-    ImGui::BeginDisabled(!d.frames || d.recording);
+    ImGui::BeginDisabled(d.recording || (i == 0 && !d.frames));
     if (Button(list, right, middle, height, caps, names[i]).pressed) Do(s, does[i]);
     ImGui::EndDisabled();
   }
@@ -864,8 +937,36 @@ float Bottom(const Stage& s) {
   return top;
 }
 
+// What was just recorded is safe, on a brush stroke at the top.
+void KeptSign(const Stage& s) {
+  const ULONGLONG now = GetTickCount64();
+  if (s.clean) g_kept_until = 0;  // a cinematic, or everything hidden
+  if (now >= g_kept_until) return;
+  const float in = Ease(std::min(1.f, (now - g_kept_since) / 280.f)), out = std::min(1.f, (g_kept_until - now) / 350.f);
+  ImDrawList* list = ImGui::GetForegroundDrawList();
+  ImGui::PushStyleVar(ImGuiStyleVar_Alpha, in * out);
+  const float big = 54 * g, little = 28 * g, star = 27 * g, words = Width(big, "RECORDING SAVED", 1.5f * g), wide = words + 2 * star + 22 * g;
+  const float x = std::round((Screen().x - wide) / 2 - (1 - in) * 90 * g), y = std::round(196 * g);
+  const float from = x - 74 * g, to = x + wide + 74 * g;
+  PaintLong(list, art::kBlack, {from + 34 * g, y + 22 * g}, {to - 6 * g, y + 82 * g}, IM_COL32(255, 255, 255, 235));
+  PaintLong(list, art::kHeader, {from, y - 41 * g}, {to + 60 * g, y + 41 * g}, kRed, 0.1f, 0.6f);
+  Paint(list, art::kStar, {x, y - star}, {x + 2 * star, y + star}, kLight);
+  Write(list, x + 2 * star + 22 * g, y, big, kLight, "RECORDING SAVED", Align::Left, 1.5f * g);
+  const float line = y + 59 * g, end = x + wide;
+  float at = x + 4 * g;
+  at += Write(list, at, line, little, kLight, g_kept_name) + 18 * g;
+  Write(list, at, line, little, kSkyBlue, Clock(g_kept_seconds));
+  if (const std::string caps = Caps("free-camera"); !caps.empty()) {
+    const float text = Width(little * 0.9f, "TO FILM IT"), keys = Keys(list, 0, 0, little * 0.75f, caps, true);
+    Write(list, end - text, line, little * 0.9f, kGrey, "TO FILM IT");
+    Keys(list, end - text - 9 * g - keys, line, little * 0.75f, caps);
+  }
+  ImGui::PopStyleVar();
+}
+
 // The last message, like the game's "PRESS START TO SKIP", and the running recording while the menu is closed.
 void Signs(const Stage& s, float bottom) {
+  KeptSign(s);
   const director::Status d = director::Get();
   const bool said = GetTickCount64() < g_said_until;
   const exporter::Status film = exporter::Now();
@@ -935,7 +1036,24 @@ bool HasSigns() {
     g_last_export = note;
     if (!note.empty()) Say(note);
   }
-  return d.recording || GetTickCount64() < g_said_until;
+  return d.recording || GetTickCount64() < std::max(g_said_until, g_kept_until);
+}
+
+void Frame(const Stage& s) {
+  static bool recording = false;
+  const director::Status d = director::Get();
+  if (!std::exchange(recording, d.recording) || d.recording) return;
+  // However it ended. The rest of Dolly goes away, unless the take is being shown already.
+  if (!d.playing) Run(s, "menu 0");
+  if (!d.note.empty()) Say(d.note);  // why it ended by itself; closing the menu took that away
+  if (!d.frames || d.length < 0.5) return d.note.empty() ? Say("That was too short to keep. [@record] records again.") : static_cast<void>(0);
+  const std::string name = FreeName(g_takes);
+  if (!SaveAs(s, g_takes, name)) return;
+  g_kept_name = name;
+  g_kept_name[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(g_kept_name[0])));
+  g_kept_seconds = d.length;
+  g_kept_since = GetTickCount64();
+  g_kept_until = g_kept_since + 4500;
 }
 
 void Do(const Stage& s, std::string_view id, bool repeat) {
@@ -988,7 +1106,7 @@ void Do(const Stage& s, std::string_view id, bool repeat) {
   else if (is("step-back", "step-forward")) Scrub(s, (d.playing ? d.clock : 0) + (is("step-back") ? -1 : 1) / 60.0);
   else if (is("to-start", "to-end")) Scrub(s, is("to-start") ? 0 : d.length);
   else if (is("camera-view")) View(d) == 2 ? static_cast<void>(Run(s, "view own")) : LookThroughPath(s);
-  else if (is("undo", "redo")) StepPath(s, is("undo"));
+  else if (is("undo", "redo")) StepBack(s, is("undo"));
   else if (is("save-film")) SaveAll(s);
   else if (is("save-film-as")) show(kFilesTab), g_name_it = true;
   else if (is("open-film")) show(kFilesTab);
@@ -1011,6 +1129,7 @@ void Do(const Stage& s, std::string_view id, bool repeat) {
   else if (is("tab-path")) show(kPathTab);
   else if (is("tab-look")) show(kLookTab);
   else if (is("tab-world")) show(kWorldTab);
+  else if (is("quality")) show(kQualityTab);
   else if (is("export")) show(kExportTab);
   else if (is("look")) Run(s, looks::Get().on ? "look on 0" : "look on 1");
 }

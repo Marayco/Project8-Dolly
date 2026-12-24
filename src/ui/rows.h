@@ -23,6 +23,7 @@ struct Row {
   bool pressed = false, hovered = false, held = false, started = false;
   float middle = 0;
   ImDrawList* list = nullptr;
+  art::Id paper = art::kRowA;
 };
 Row Strip(const char* id, bool lit, bool clickable = true);
 float Inset(const Row& r);

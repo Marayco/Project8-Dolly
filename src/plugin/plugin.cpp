@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "core/build_check.h"
+#include "core/history.h"
 #include "kinhook/kinhook.hpp"
 #include "plugin/camera.h"
 #include "plugin/director.h"
@@ -26,6 +27,7 @@
 #include "plugin/looks.h"
 #include "plugin/overlay.h"
 #include "plugin/pipe.h"
+#include "plugin/quality.h"
 #include "plugin/window.h"
 #include "ui/art.h"
 #include "ui/keys.h"
@@ -41,6 +43,7 @@ namespace window = dolly::window;
 namespace director = dolly::director;
 namespace looks = dolly::looks;
 namespace exporter = dolly::exporter;
+namespace quality = dolly::quality;
 
 constexpr std::uint32_t kDrawFrame = 0x822FA7F8;  // particles, world, then the 2D layer
 constexpr std::uint32_t kDrawHud = 0x822FFAB8;
@@ -116,12 +119,18 @@ bool g_menu = false;
 bool g_flying = false;   // with the menu up, the mouse turns the camera instead of moving the pointer
 bool g_clean = false;    // nothing is drawn on the picture
 bool g_turning = false;  // the right mouse button is held in the picture
+float g_ctrl_for = 0;     // seconds Ctrl has been down
+bool g_ctrl_spent = false;  // it was for a chord
+bool g_ctrl_alone = false;  // nothing else has moved the camera since
+bool g_undo_sink = false;
+float g_ctrl_from = 0;       // how high the camera was when it began to sink
 camera::Shot g_own;      // where the free camera was left when the picture went to the path
 bool g_has_own = false;
 struct Before {          // what the cinematic or the export interrupted
   bool on = false, menu = false, flying = false, clean = false, free = false, playing = false, use_path = true;
   camera::Shot shot;
 } g_before;
+dolly::History<dolly::Look> g_history;
 LARGE_INTEGER g_last_time{}, g_frequency{};
 std::uint64_t g_frames = 0;
 #ifdef DOLLY_DEV
@@ -266,18 +275,33 @@ void Controls(PPCContext& ctx, const window::Input& in, const overlay::Focus& fo
       else if (director::Get().playing) Execute(ctx, "play 0");
       continue;
     }
-    if (const dolly::KeyBinding* b = ui::Map().Press(pressed, flying()); b && (working || b->always)) ui::Do(StageNow(ctx), b->id, e.repeat);
+    if (const dolly::KeyBinding* b = ui::Map().Press(pressed, flying()); b && (working || b->always)) {
+      if (e.ctrl && ui::Map().Uses(*b, pressed)) g_undo_sink = !g_ctrl_spent && g_ctrl_alone, g_ctrl_spent = true;
+      ui::Do(StageNow(ctx), b->id, e.repeat);
+    }
   }
   if (g_before.on && !Showing()) EndShow(ctx);
   if (!camera::Free()) g_turning = false;
   if (g_clean && !camera::Free() && !director::Get().playing) g_clean = false, SetFree(ctx, false);  // back to plain skating
+  // Ctrl also flies down. Pressed for a chord it must not move the shot, so it counts only once it is clear that it is alone.
+  if (!in.held[VK_CONTROL]) g_ctrl_for = 0, g_ctrl_spent = false;
+  else g_ctrl_for += seconds;
   if (camera::Free() && !focus.typing && !ui::Listening()) {
     const bool all = flying();
+    const bool ctrl = !g_ctrl_spent && g_ctrl_for >= 0.2f;
     const dolly::Keymap& keys = ui::Map();
-    const auto axis = [&](const char* plus, const char* minus) { return (keys.Held(plus, in.held, all) ? 1.f : 0.f) - (keys.Held(minus, in.held, all) ? 1.f : 0.f); };
+    if (ctrl && g_ctrl_for - seconds < 0.2f) g_ctrl_from = camera::Current().position.y, g_ctrl_alone = all;
+    const auto axis = [&](const char* plus, const char* minus) { return (keys.Held(plus, in.held, all, ctrl) ? 1.f : 0.f) - (keys.Held(minus, in.held, all, ctrl) ? 1.f : 0.f); };
     fly.move = {axis("fly-right", "fly-left"), axis("fly-up", "fly-down"), axis("fly-forward", "fly-back")};
     fly.roll = axis("roll-right", "roll-left");
     fly.speed = g_fly_speed * (keys.Held("fly-fast", in.held) ? 4.f : 1.f) * (keys.Held("fly-slow", in.held) ? 0.25f : 1.f);
+  }
+  if (fly.move.x != 0 || fly.move.z != 0 || fly.move.y > 0 || ui::Map().Held("fly-down", in.held, flying(), false)) g_ctrl_alone = false;  // or it is on its way somewhere
+  // Held a little too long before the other key, it has already sunk.
+  if (std::exchange(g_undo_sink, false) && camera::Free() && g_ctrl_for >= 0.2f && g_ctrl_for < 0.8f) {
+    camera::Shot back = camera::Current();
+    back.position.y = g_ctrl_from;
+    camera::Place(back);
   }
   fly.look_x = in.look_x;
   fly.look_y = in.look_y;
@@ -297,6 +321,8 @@ void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
   const bool signs = ui::HasSigns() || exporter::Now().running;
   const overlay::Focus focus = overlay::Frame(in, seconds, g_menu || signs, [&](float scale) { ui::Draw(StageNow(ctx), scale); });
   Controls(ctx, in, focus, seconds);
+  ui::Frame(StageNow(ctx));
+  g_history.Watch(looks::Get(), director::Get().path->steps(), focus.held);
   input::KeepFromGame(director::WantsPad());
   camera::Shot title;
   float game_seconds = 0;
@@ -305,7 +331,10 @@ void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
   exporter::Frame(ctx);
   if (world) director::BeforeDraw(ctx, title, game_seconds, seconds);
   static double clock = 0;
-  looks::Frame(ctx, director::Get().playing ? director::Get().clock : clock += seconds);
+  looks::Frame(ctx, director::Get().playing ? director::Get().clock : clock += seconds, world);
+  int width = 0, height = 0;
+  overlay::Size(width, height);
+  quality::Frame(width, height);
 #ifdef DOLLY_DEV
   g_drawing = true;
 #endif
@@ -370,12 +399,30 @@ std::string StartTrace(std::uint32_t function, int calls, std::uint32_t match) {
 }
 #endif
 
+// The camera path and the look share one row of steps.
+std::string StepBack(PPCContext& ctx, bool back) {
+  if (director::Get().recording) return "error: Stop recording first.";
+  g_history.Watch(looks::Get(), director::Get().path->steps(), false);
+  const auto path = [&] {
+    std::string reply;
+    return director::Command(ctx, back ? "path undo" : "path redo", reply) && reply.rfind("error: ", 0) != 0;
+  };
+  dolly::Look look = looks::Get();
+  const dolly::Step step = back ? g_history.Undo(look, path) : g_history.Redo(look, path);
+  if (step == dolly::Step::None) return back ? "error: There is nothing to undo." : "error: There is nothing to redo.";
+  const char* what = step == dolly::Step::Path ? "camera path" : look.world == looks::Get().world ? "look" : "world";
+  const bool whole = step != dolly::Step::Look || looks::Put(look);
+  g_history.Settle(looks::Get());
+  return std::string(back ? "note: Undone: " : "note: Done again: ") + what + (whole ? "." : ", without its colour table, which could not be read.");
+}
+
 // One command, on the title's thread: from the menu, a key or the pipe.
 std::string Execute(PPCContext& ctx, const std::string& line) {
   std::istringstream in(line);
   std::string word;
   in >> word;
   if (word == "state") return Describe(ctx);
+  if (word == "undo" || word == "redo") return StepBack(ctx, word == "undo");
   if (word == "free" || word == "freeze" || word == "hud" || word == "menu") {
     int on = 0;
     if (!(in >> on)) return "error: say 0 or 1";
@@ -444,7 +491,7 @@ std::string Execute(PPCContext& ctx, const std::string& line) {
   }
   if (line == "export start") return g_before.on ? "error: Stop the cinematic first." : StartShow(ctx, true);
   std::string reply;
-  return exporter::Command(ctx, line, reply) || looks::Command(line, reply) || director::Command(ctx, line, reply) ? reply : std::string("error: unknown command");
+  return exporter::Command(ctx, line, reply) || quality::Command(line, reply) || looks::Command(line, reply) || director::Command(ctx, line, reply) ? reply : std::string("error: unknown command");
 }
 
 std::string Command(const std::string& line) {
@@ -457,6 +504,7 @@ std::string Command(const std::string& line) {
       SetFree(ctx, false);
       director::Leave();
       looks::Leave(ctx);
+      quality::Leave();
       input::KeepFromGame(false);
       g_speed = 1;
       g_frozen = g_hide_hud = g_clean = false;
@@ -482,6 +530,16 @@ std::string Command(const std::string& line) {
     if (word == "wheel!") window::Post(WM_MOUSEWHEEL, MAKEWPARAM(0, a * WHEEL_DELTA), at);
     return "ok";
   }
+  if (word == "cover!") return window::Cover() ? "ok" : "error: no window";
+  // "pad! <buttons, hex> <milliseconds> <left stick up>": as if on the controller.
+  if (word == "pad!") {
+    unsigned buttons = 0;
+    int ms = 100, up = 0;
+    in >> std::hex >> buttons >> std::dec >> ms >> up;
+    input::Press(buttons, ms, up);
+    return "ok";
+  }
+  if (word == "quality!") return OnTitleThread([](PPCContext&) { return quality::Describe(); });
   if (word == "depths!") {
     int only = -1;
     in >> only;
@@ -672,6 +730,13 @@ DWORD WINAPI Main(void* self) {
     Log("refused: %s", problem.c_str());
     return 1;
   }
+  // Two copies from two folders would hook each other.
+  const HANDLE only = CreateMutexW(nullptr, FALSE, (L"Project8Dolly-in-" + std::to_wstring(GetCurrentProcessId())).c_str());
+  if (only && GetLastError() == ERROR_ALREADY_EXISTS) {
+    CloseHandle(only);
+    Log("refused: another Dolly is in this game already");
+    return 1;
+  }
   QueryPerformanceFrequency(&g_frequency);
   if (!guest::Bind() || !AttachToTitle()) {
     Log("refused: could not attach to the title");
@@ -688,6 +753,7 @@ DWORD WINAPI Main(void* self) {
   dolly::art::Load(GameData());
   Log("menu: the game's letters %s", dolly::art::Letters() ? "read" : "not found, using Windows'");
   if (const auto folder = director::Folder(); !folder.empty()) ui::LoadKeys(folder / L"keys.txt");
+  quality::Load();
   std::string problem;
   bool drawing = false;
   for (int i = 0; i < 120 && !(drawing = window::Install() && overlay::Install(problem)); ++i) Sleep(500);
@@ -719,10 +785,13 @@ DWORD WINAPI Main(void* self) {
   (void)g_skip.Remove();
 #endif
   const auto frame = g_draw_hook.Remove(), hud = g_hud_hook.Remove(), clock = g_clock_hook.Remove();
-  const bool window_free = window::Remove(), picture_free = overlay::Remove();
-  Log("left: frame hook %s, hud hook %s, window %d, picture %d", frame.ok() ? "removed" : frame.detail.c_str(), hud.ok() ? "removed" : hud.detail.c_str(), window_free, picture_free);
-  std::fclose(g_log);
-  if (!frame.ok() || !hud.ok() || !clock.ok() || !window_free || !picture_free) return 1;  // still in use somewhere, so the code has to stay
+  const std::string window = window::Remove();
+  const bool picture_free = overlay::Remove();
+  Log("left: frame hook %s, hud hook %s, window %s, picture %d", frame.ok() ? "removed" : frame.detail.c_str(), hud.ok() ? "removed" : hud.detail.c_str(), window.c_str(), picture_free);
+  if (g_log) std::fclose(g_log);  // none when another game holds the file
+  g_log = nullptr;
+  if (only) CloseHandle(only);
+  if (!frame.ok() || !hud.ok() || !clock.ok() || !picture_free) return 1;  // still in use somewhere, so the code has to stay
   Sleep(500);  // the import hook's last caller may still be on its way out
   FreeLibraryAndExitThread(static_cast<HMODULE>(self), 0);
 }

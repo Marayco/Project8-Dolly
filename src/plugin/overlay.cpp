@@ -13,6 +13,7 @@
 #include "backends/imgui_impl_vulkan.h"
 #include "imgui.h"
 #include "plugin/effects.h"
+#include "plugin/shadows.h"
 #include "plugin/exporter.h"
 #include "plugin/vulkan.h"
 #include "ui/style.h"
@@ -333,6 +334,7 @@ void Leave(VkQueue queue) {
   g_backend = g_show = false;
   DropImages();
   effects::Drop(queue != VK_NULL_HANDLE);
+  shadows::Drop(queue != VK_NULL_HANDLE);
   Free(g_film);
 #ifdef DOLLY_DEV
   Free(g_look_at);
@@ -369,6 +371,7 @@ VkResult VKAPI_CALL OnCreateSwapchain(VkDevice device, const VkSwapchainCreateIn
   if (g_format != VK_FORMAT_UNDEFINED && g_format != c.imageFormat) g_failed = true;  // never seen: the interface was built for the old format
   g_format = c.imageFormat;
   g_size = c.imageExtent;
+  effects::SetScreen(static_cast<int>(g_size.width), static_cast<int>(g_size.height));
   return r;
 }
 
@@ -377,9 +380,11 @@ VkResult VKAPI_CALL OnPresent(VkQueue queue, const VkPresentInfoKHR* info) {
   if (g_leaving) {
     // A few pictures later, because the game may be recording work with the depth picture right now.
     static int passed = 0;
+    shadows::Present(g_gpu, g_device, queue);  // in case there was nothing to see since it was told to stop
     if (++passed == 8) Leave(queue);
     return g_present.original(queue, info);
   }
+  shadows::Present(g_gpu, g_device, queue);
   VkSemaphore drawn = VK_NULL_HANDLE;
   if (info->swapchainCount != 1 || info->pSwapchains[0] != g_chain || !Draw(queue, *info, info->pImageIndices[0], drawn)) return g_present.original(queue, info);
   VkPresentInfoKHR p = *info;
@@ -431,7 +436,7 @@ bool Install(std::string& problem) {
     ui::LoadFonts();
   }
   if (!g_caps.Set(kSurfaceCaps, OnSurfaceCaps) || !g_create.Set(kCreateSwapchain, OnCreateSwapchain) || !g_present.Set(kPresent, OnPresent) ||
-      !g_acquire.Set(kAcquire, OnAcquire) || !effects::Install()) {
+      !g_acquire.Set(kAcquire, OnAcquire) || !shadows::Install() || !effects::Install()) {
     problem = "The game's drawing functions are not where they should be.";
     return false;
   }
@@ -440,9 +445,12 @@ bool Install(std::string& problem) {
 }
 
 bool Remove() {
+  shadows::Stop();
   effects::Restore();
   g_leaving = true;
   const bool gone = !g_device || WaitForSingleObject(g_gone, 3000) == WAIT_OBJECT_0;
+  if (!gone) shadows::Drop(false);
+  shadows::Restore();
   g_caps.Restore();
   g_acquire.Restore();
   g_create.Restore();
@@ -494,7 +502,12 @@ Focus Frame(const window::Input& input, float seconds, bool show, const std::fun
   build(scale);
   ImGui::Render();
   window::SetPointer(ImGui::GetMouseCursor());
-  return {io.WantCaptureMouse, io.WantTextInput};
+  return {io.WantCaptureMouse, io.WantTextInput, ImGui::IsMouseDown(0)};
+}
+
+void Size(int& width, int& height) {
+  std::lock_guard lock(g_ui);
+  width = static_cast<int>(g_size.width), height = static_cast<int>(g_size.height);
 }
 
 #ifdef DOLLY_DEV

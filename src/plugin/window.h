@@ -1,6 +1,7 @@
 #pragma once
 // The game's window: collects the keyboard and mouse for Dolly, and keeps them from the game while Dolly is using them.
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace dolly::window {
@@ -24,7 +25,7 @@ struct Input {
 };
 
 bool Install();
-bool Remove();  // false when another program hooked the window after Dolly, so this code has to stay
+std::string Remove();  // says for the log how it went
 void Set(const Mode& mode);
 // The keys that are Dolly's at all times: for each, a bit for every way to hold Ctrl (1), Shift (2) and Alt (4) with it.
 void SetHotkeys(const std::uint8_t (&keys)[256]);
@@ -33,6 +34,7 @@ void SetPointer(int cursor);  // an ImGuiMouseCursor
 bool PointerLocked();  // the port keeps the pointer to itself (its own mouse setting is on)
 Input Take();
 #ifdef DOLLY_DEV
+bool Cover();
 void Turn(int x, int y);  // as if the mouse moved that far while it is held
 void Post(std::uint32_t message, std::uintptr_t w, std::intptr_t l);  // as if it came from Windows
 #endif

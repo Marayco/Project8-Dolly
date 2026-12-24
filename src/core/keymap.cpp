@@ -68,6 +68,8 @@ const std::vector<KeyBinding>& DefaultBindings() {
       Everywhere("freeze", "Freeze the game"),
       Everywhere("pointer", "Keep the mouse on the camera", {kTab}),
       Everywhere("hide", "Hide everything", {'H'}),
+      Everywhere("undo", "Undo", With('Z')),
+      Everywhere("redo", "Redo", With('Y')),
       Hold("fly-forward", "Forward", 'W'),
       Hold("fly-back", "Back", 'S'),
       Hold("fly-left", "Left", 'A'),
@@ -95,8 +97,6 @@ const std::vector<KeyBinding>& DefaultBindings() {
       Editor("key", "Add a key", {'K'}),
       Editor("unkey", "Remove this key", {kDelete}),
       Editor("camera-view", "Path camera or your own", {'V'}),
-      Editor("undo", "Undo", With('Z')),
-      Editor("redo", "Redo", With('Y')),
       Editor("open-film", "Open", With('O')),
       Editor("save-film", "Save", With('S')),
       Editor("save-film-as", "Save under a new name", With('S', true)),
@@ -175,10 +175,24 @@ const KeyBinding* Keymap::Press(const Chord& pressed, bool flying) const {
   return nullptr;
 }
 
-bool Keymap::Held(std::string_view id, const bool (&down)[256], bool flying) const {
+bool Keymap::Held(std::string_view id, const bool (&down)[256], bool flying, bool ctrl_flies) const {
   const KeyBinding* b = Find(id);
-  return b && (flying || !down[kCtrl]) &&
-         std::any_of(std::begin(b->chords), std::end(b->chords), [&](const Chord& c) { return c.key && down[c.key & 255] && (flying || !Exact(c, KeyScope::Editor)); });
+  // Ctrl and Z undo, also while Ctrl alone flies down and Z alone rolls. Every other key goes on doing what it does.
+  const auto chord = [&](int key) { return down[kCtrl] && key != kCtrl && down[key] && Exact({key, true, down[kShift], down[kAlt]}, KeyScope::Everywhere); };
+  const auto spent = [&](int key) {
+    if (key != kCtrl) return chord(key);
+    if (!ctrl_flies) return true;
+    for (int other = 1; other < 256; ++other)
+      if (chord(other)) return true;
+    return false;
+  };
+  return b && (flying || !down[kCtrl]) && std::any_of(std::begin(b->chords), std::end(b->chords), [&](const Chord& c) {
+           return c.key && down[c.key & 255] && (flying ? !spent(c.key & 255) : !Exact(c, KeyScope::Editor));
+         });
+}
+bool Keymap::Uses(const KeyBinding& b, const Chord& pressed) const {
+  const Chord c = Plain(pressed);
+  return b.chords[0] == c || b.chords[1] == c;
 }
 
 bool Keymap::Take(const KeyBinding& from, const Chord& chord, std::string* taken_from) {

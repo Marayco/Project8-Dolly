@@ -21,6 +21,7 @@ void Say(const std::string& text);
 bool Run(const Stage& stage, const std::string& command);  // says what went wrong
 bool HasSigns();                                           // something to show while the menu is closed
 void Draw(const Stage& stage, float scale);
+void Frame(const Stage& stage);  // once a drawn frame, shown or not: keeps what was just recorded and goes back to the game
 void Closed();  // drops half-made changes and old messages
 
 // What a key does, by the name of its binding (core/keymap.h). repeat: the key is being held down.

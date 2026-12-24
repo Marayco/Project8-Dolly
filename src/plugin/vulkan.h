@@ -48,7 +48,8 @@ inline PFN_vkVoidFunction LoadVulkan(const char* name, void* = nullptr) {
   X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool)                         \
   X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateShaderModule)          \
   X(vkDestroyShaderModule) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets)                  \
-  X(vkCmdPushConstants) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw)
+  X(vkCmdPushConstants) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw)                                                                        \
+  X(vkCmdBlitImage) X(vkCmdClearDepthStencilImage) X(vkGetPhysicalDeviceFormatProperties)
 struct Vk {
 #define X(f) PFN_##f f = nullptr;
   DOLLY_VK(X)

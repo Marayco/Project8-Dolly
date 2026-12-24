@@ -11,6 +11,8 @@ struct Settings {
   bool active = false;       // something is to be drawn at all
   bool focus = false;        // with depth of field
   bool fog = false;          // as the look's world has it
+  float shaded = 0;          // how much shade in the corners
+  float crisp = 0;           // sharpening
   Look look;
   float fov = 60;            // horizontal degrees
   float distance = 5;        // of what is sharp, metres along the view
@@ -19,6 +21,9 @@ struct Settings {
 };
 void Set(const Settings& settings);         // from the title's thread
 void SetLut(std::shared_ptr<const Lut> lut);
+void SetScreen(int width, int height);     // of the window, so that a bigger picture is made smaller evenly
+void SetSlant(bool sharp);                  // textures seen at a slant; for samplers the game makes from now on
+int Slanted();                              // how many were made that way
 bool DepthSeen();                           // the game's depth reaches Dolly, so there can be focus and fog
 
 bool Install();  // the places where the game's depth is found

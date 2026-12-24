@@ -150,6 +150,7 @@ void ApplyStyle(float scale) {
 void Paint(ImDrawList* list, art::Id id, ImVec2 a, ImVec2 b, ImU32 tint) {
   tint = ImGui::GetColorU32(tint);
   if (ImFontAtlasRect r; Place(id, r)) Part(list, r, a, b, 0, 1, tint);
+  else if (id == art::kBlack) list->AddRectFilled(a, b, tint & IM_COL32_A_MASK);
   else if (id != art::kScribble && id != art::kLogo) list->AddRectFilled(a, b, tint);
 }
 

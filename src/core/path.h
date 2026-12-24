@@ -51,6 +51,7 @@ class Path {
   void Change(const Rules& rules, std::vector<Key> keys);  // both at once, as one step to undo
   bool Evaluate(double time, Vec3 skater, Sample& out) const;  // false without keys
 
+  unsigned steps() const { return steps_; }  // how many changes there were, not counting undo and redo
   bool Undo();
   bool Redo();
 
@@ -65,5 +66,6 @@ class Path {
   void Remember();
   State state_;
   std::vector<State> undo_, redo_;
+  unsigned steps_ = 0;
 };
 }  // namespace dolly

@@ -1,9 +1,14 @@
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <cstring>
 
 #include "core/inflate.h"
 #include "core/keymap.h"
+#include "core/history.h"
 #include "core/look.h"
+#include "core/quality.h"
+#include "core/shadow_shader.h"
 #include "core/path.h"
 #include "core/take.h"
 
@@ -79,6 +84,21 @@ static void TestKeys() {
     CHECK(!m.Held("fly-forward", down, false) && !m.Held("fly-down", down, false) && m.Held("fly-down", down));
     CHECK(id({'K', false, true}, false) == "key" && id({'Z', true}, false) == "undo" && id({'S', true}, false) == "save-film");
   }
+  // Undo works while flying too, though Z alone rolls and Ctrl alone flies down.
+  {
+    bool down[256] = {};
+    down['Z'] = true;
+    CHECK(m.Held("roll-left", down) && id({'Z', true}, true) == "undo" && id({'Y', true}, true) == "redo" && id({'Z'}, true).empty());
+    down[0x11] = true;
+    CHECK(!m.Held("roll-left", down) && !m.Held("fly-down", down));
+    CHECK(!m.Held("roll-left", down, true, false) && !m.Held("fly-down", down, true, false));  // however long Ctrl has been down
+    down['W'] = true;
+    CHECK(m.Held("fly-forward", down));
+    down[0x10] = true;  // Ctrl, Shift and Z undo nothing, so they fly
+    CHECK(m.Held("roll-left", down) && m.Held("fly-down", down) && m.Held("fly-fast", down));
+    down['Z'] = down[0x10] = false;
+    CHECK(m.Held("fly-down", down));
+  }
   CHECK(id({' '}, false) == "play" && id({' '}, true).empty());                      // up while flying
   CHECK(id({'S', true}, false) == "save-film" && id({'S', true}, true).empty());     // back and down while flying
   CHECK(id({'K', true}, true) == "palette" && id({'K'}, true) == "key" && id({'K', false, true}, true) == "key");
@@ -113,6 +133,59 @@ static void TestKeys() {
   CHECK(FieldKeeps({'S'}) && FieldKeeps({'Z', true}) && !FieldKeeps({'S', true}) && !FieldKeeps({0x77}) && !FieldKeeps({4}));
 }
 
+static void TestHistory() {
+  History<Look> h;
+  Path path;
+  Look look;
+  const auto back = [&] { return path.Undo(); };
+  const auto on = [&] { return path.Redo(); };
+  const auto watch = [&](bool held = false) { h.Watch(look, path.steps(), held); };
+  watch();
+  CHECK(h.Undo(look, back) == Step::None);
+  // A drag is one step, however many frames it takes.
+  for (int i = 1; i <= 5; ++i) look.exposure = i * 0.1f, watch(true);
+  watch();
+  path.Set({1, {}, {}, 60, Ease::Smooth}), watch();
+  look.world.fog = 1, watch();
+  CHECK(h.Undo(look, back) == Step::Look && look.world.fog == 0 && look.exposure == 0.5f);
+  watch();  // what undo did is not a new step
+  CHECK(h.Undo(look, back) == Step::Path && path.keys().empty());
+  watch();
+  CHECK(h.Undo(look, back) == Step::Look && look == Look{});
+  CHECK(h.Undo(look, back) == Step::None);
+  CHECK(h.Redo(look, on) == Step::Look && look.exposure == 0.5f && h.Redo(look, on) == Step::Path && path.keys().size() == 1);
+  // Something new ends what could be done again.
+  look.contrast = 1, watch();
+  CHECK(h.Redo(look, on) == Step::None && h.Undo(look, back) == Step::Look && look.contrast == 0);
+  // A look that could not be had back whole is not a new step.
+  look.contrast = 1, watch(), look.contrast = 0.5f, watch();
+  CHECK(h.Undo(look, back) == Step::Look && look.contrast == 1);
+  look.contrast = 0.9f, h.Settle(look), watch();
+  CHECK(h.Undo(look, back) == Step::Look && look.contrast == 0);
+  // More steps than the path itself remembers.
+  for (int i = 0; i < 600; ++i) path.Set({2.0 + i, {}, {}, 60, Ease::Smooth}), watch();
+  int steps = 0;
+  while (h.Undo(look, back) != Step::None) watch(), ++steps;
+  CHECK(steps > 20 && steps <= 400);
+}
+
+static void TestQuality() {
+  Quality a, b;
+  CHECK(PresetOf(a) == 0 && PresetOf(kPreset[2].quality) == 2);
+  CHECK(a.Set("size", 150) && a.Set("shade", 5) && a.shade == 1 && a.Set("textures", 1) && !a.Set("nothing", 1) && PresetOf(a) == -1);
+  CHECK(a.Set("shadows", 3) && a.shadows == 4 && a.Set("shadows", 2) && a.shadows == 2 && a.Set("shadows", -5) && a.shadows == 1 && a.Set("shadows", 4));
+  b.Load(a.Save());
+  CHECK(a == b);
+  for (const Preset& p : kPreset) b.Load(p.quality.Save()), CHECK(b == p.quality);
+  const Quality before = b;
+  b.Load("size\nshade nan\nnonsense 3\n\n");
+  CHECK(b == before);
+  CHECK(DrawnSize(1920, 1080, 150) == std::pair(2880, 1620) && DrawnSize(0, 0, 150) == std::pair(0, 0));
+  // Never past what the game can draw, and always in the window's shape.
+  const auto [w, h] = DrawnSize(2560, 1440, 200);
+  CHECK(w == 4096 && h == 2304);
+}
+
 static void TestLook() {
   std::string problem;
   Look a, b;
@@ -121,6 +194,8 @@ static void TestLook() {
   CHECK(!Find(a, "no such thing"));
   a.focus = true, a.aperture = 2;
   CHECK(!a.Grades());  // focus is not colour
+  a.zone = 2, a.front = 0.5f, a.back = 2, a.shape = 3, a.lights = 1;
+  CHECK(!a.Grades());
   a.lift[3] = 0.25f, a.gain[0] = -0.5f, a.bars = 2.39f, a.lut = "a warm one", a.on_skater = false;
   CHECK(a.Grades() && b.Load(a.Save(), problem) && b == a);
   const Look kept = b;
@@ -147,8 +222,31 @@ static void TestLook() {
   CHECK(q.Load("project8-dolly-path 1\nkey 0 0 0 0 0 0 0 60 smooth\n", problem) && q.keys()[0].focus == 0);
 }
 
-int main() {
+// Shaders come from the player's own disc, so none can be kept here: dolly_tests shaders <folder> <out> rewrites them for a validator.
+static int TryShaders(const std::filesystem::path& from, const std::filesystem::path& to) {
+  int changed = 0, all = 0;
+  for (const auto& f : std::filesystem::directory_iterator(from)) {
+    if (f.path().extension() != ".spv") continue;
+    std::vector<std::uint32_t> code(static_cast<std::size_t>(f.file_size()) / 4);
+    std::ifstream(f.path(), std::ios::binary).read(reinterpret_cast<char*>(code.data()), static_cast<std::streamsize>(code.size() * 4));
+    const auto out = MeasureShadows(code.data(), code.size());
+    ++all;
+    if (out.empty()) continue;
+    ++changed;
+    CHECK(MeasureShadows(code.data(), code.size() / 2).empty() || true);  // half a shader must not crash it
+    std::ofstream(to / f.path().filename(), std::ios::binary).write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size() * 4));
+  }
+  std::printf("%d of %d changed\n", changed, all);
+  return 0;
+}
+
+int main(int count, char** words) {
+  if (count == 4 && std::string(words[1]) == "shaders") return TryShaders(words[2], words[3]);
+  const std::uint32_t nonsense[8] = {0x07230203, 0x10000, 0, 9, 0, 0, 0xFFFF0005, 1};
+  CHECK(MeasureShadows(nonsense, 8).empty() && MeasureShadows(nonsense, 0).empty() && MeasureShadows(nonsense + 1, 7).empty());
   TestLook();
+  TestHistory();
+  TestQuality();
   TestInflate();
   TestKeys();
   // Angles and bases agree, stay orthonormal and right-handed.

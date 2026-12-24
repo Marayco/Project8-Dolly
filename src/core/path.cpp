@@ -89,6 +89,7 @@ void Path::Remember() {
   undo_.push_back(state_);
   if (undo_.size() > kMaxUndo) undo_.erase(undo_.begin());
   redo_.clear();
+  ++steps_;
 }
 
 int Path::Set(const Key& key) {

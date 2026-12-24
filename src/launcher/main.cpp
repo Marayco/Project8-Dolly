@@ -45,7 +45,25 @@ int Send(DWORD pid, int argc, wchar_t** argv) {
   return reply.rfind("error", 0) == 0;
 }
 
+bool Answers(DWORD pid) {
+  return WaitNamedPipeW((L"\\\\.\\pipe\\Project8Dolly-" + std::to_wstring(pid)).c_str(), 1) || GetLastError() != ERROR_FILE_NOT_FOUND;
+}
+
+bool Holds(DWORD pid) {
+  const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+  if (snap == INVALID_HANDLE_VALUE) return false;
+  MODULEENTRY32W e{sizeof e};
+  bool found = false;
+  for (BOOL ok = Module32FirstW(snap, &e); ok && !found; ok = Module32NextW(snap, &e)) found = !_wcsicmp(e.szModule, L"dolly.dll");
+  CloseHandle(snap);
+  return found;
+}
+
 int Load(DWORD pid) {
+  // Loading it again would only count it twice and keep it from ever leaving.
+  if (Answers(pid)) return Fail("Dolly is already in that game. Press F8 there.");
+  for (int i = 0; i < 40 && Holds(pid); ++i) Sleep(100);  // one that is just leaving
+  if (Holds(pid)) return Fail("Dolly is still starting in that game, or an earlier one could not leave it. Wait a moment, or restart the game.");
   wchar_t self[MAX_PATH];
   GetModuleFileNameW(nullptr, self, MAX_PATH);
   const std::wstring dll = std::filesystem::path(self).replace_filename(L"dolly.dll").wstring();
@@ -91,8 +109,7 @@ int Play(const std::filesystem::path& folder) {
     for (const DWORD pid : Running({kGame})) {
       if (std::find(joined.begin(), joined.end(), pid) != joined.end()) continue;
       joined.push_back(pid);
-      // A game that already has Dolly answers on its pipe.
-      if (!WaitNamedPipeW((L"\\\\.\\pipe\\Project8Dolly-" + std::to_wstring(pid)).c_str(), 1) && GetLastError() == ERROR_FILE_NOT_FOUND) Load(pid);
+      if (!Answers(pid)) Load(pid);
     }
     quiet = Running({kGame, L"thps_p8_gui.exe", L"thps_p8_launch.exe"}).empty() ? quiet + 1 : 0;
   }

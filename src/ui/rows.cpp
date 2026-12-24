@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace dolly::ui {
+constexpr float kEnds = 0.12f;  // the rough part of a row at each end
 Row Strip(const char* id, bool lit, bool clickable) {
   Row r;
   r.list = ImGui::GetWindowDrawList();
@@ -20,8 +22,10 @@ Row Strip(const char* id, bool lit, bool clickable) {
     ImGui::Dummy({r.b.x - r.a.x, r.b.y - r.a.y});
   }
   ImGui::Dummy({0, std::round(kGap * g)});
-  Paint(r.list, art::kRow, r.a, r.b, lit ? kDeepRed : r.hovered ? IM_COL32_WHITE : IM_COL32(226, 226, 226, 240));
-  if (r.hovered && !lit) r.list->AddRectFilled(r.a, {r.a.x + std::round(5 * g), r.b.y}, kRed);
+  // Three of them take turns, so that no two rows on top of each other have the same edge.
+  r.paper = static_cast<art::Id>(art::kRowA + static_cast<int>((r.a.y - ImGui::GetWindowPos().y) / ((kRowHeight + kGap) * g) + 0.5f) % 3);
+  PaintLong(r.list, r.paper, r.a, r.b, lit ? kDeepRed : r.hovered ? IM_COL32_WHITE : IM_COL32(226, 226, 226, 240), kEnds, kEnds);
+  if (r.hovered && !lit) Paint(r.list, art::kTick, {r.a.x + 2 * g, r.a.y - g}, {r.a.x + 12 * g, r.b.y + g}, kRed);
   return r;
 }
 float Inset(const Row& r) { return r.a.x + (kInset + (r.hovered ? 4 : 0)) * g; }
@@ -46,14 +50,29 @@ bool Slider(const char* label, float& value, float low, float high, float usual,
   };
   words(kInk);
   const float mark = place(usual);
-  r.list->AddRectFilled({mark - g, r.b.y - 7 * g}, {mark + g, r.b.y}, ImGui::GetColorU32(IM_COL32(0, 34, 46, 120)));
+  if (usual > low && usual < high) Paint(r.list, art::kTick, {mark - 2.5f * g, r.b.y - 12 * g}, {mark + 2.5f * g, r.b.y - g}, IM_COL32(0, 34, 46, 150));
   if (to > from) {
-    r.list->PushClipRect({from, r.a.y}, {to, r.b.y}, true);
-    Paint(r.list, art::kRow, r.a, r.b, r.hovered ? IM_COL32(74, 104, 168, 255) : IM_COL32(60, 86, 142, 255));
+    // A stroke of its own, so where it stops is as rough as where the row does.
+    const float out = 5 * g, a = from > r.a.x + 1 ? from - out : r.a.x, b = to < r.b.x - 1 ? to + out : r.b.x;
+    PaintLong(r.list, r.paper, {a, r.a.y}, {b, r.b.y}, r.hovered ? IM_COL32(74, 104, 168, 255) : IM_COL32(60, 86, 142, 255), kEnds, kEnds);
+    // Letters change colour where the paint is still thick enough to read them on.
+    const float thick = to < r.b.x - 1 ? to - 15 * g : to;
+    r.list->PushClipRect({from, r.a.y}, {thick, r.b.y}, true);
     words(kLight);
     r.list->PopClipRect();
+    r.list->PushClipRect({std::max(thick, from), r.a.y}, {b, r.b.y}, true);
+    words(kInk);
+    r.list->PopClipRect();
   }
-  r.list->AddRectFilled({cut - std::round(1.5f * g), r.a.y - g}, {cut + std::round(1.5f * g), r.b.y + g}, ImGui::GetColorU32(kInk));
+  const float at = std::clamp(cut, r.a.x + 8 * g, r.b.x - 8 * g);
+  // On a word only its ends show, above and below the letters.
+  const bool on_words = at < Inset(r) + Width(kText * g, label) + 6 * g || at > r.b.x - kInset * g - Width(kText * g, shown) - 6 * g;
+  const float gap = on_words ? 11 * g : 0;
+  for (const auto [top, bottom] : {std::pair{r.a.y - 4 * g, r.middle - gap}, std::pair{r.middle + gap, r.b.y + 4 * g}}) {
+    r.list->PushClipRect({at - 8 * g, top}, {at + 8 * g, bottom}, true);
+    Paint(r.list, art::kTick, {at - 5 * g, r.a.y - 2 * g}, {at + 5 * g, r.b.y + 2 * g}, kInk);
+    r.list->PopClipRect();
+  }
   return changed;
 }
 
@@ -118,7 +137,7 @@ void Field(const Row& r, float from, float to) {
 }
 void EndField(const Row& r, float from, float to, ImVec2 back) {
   const bool active = ImGui::IsItemActive(), over = ImGui::IsItemHovered();
-  r.list->AddRectFilled({from, r.b.y - 6 * g}, {to, r.b.y - (active ? 3.5f : 4.5f) * g}, ImGui::GetColorU32(active || over ? kRed : IM_COL32(0, 34, 46, 90)));
+  PaintLong(r.list, art::kStroke, {from - 4 * g, r.b.y - 9 * g}, {to + 4 * g, r.b.y - (active ? 3 : 4) * g}, active || over ? kRed : IM_COL32(0, 34, 46, 120), 0.06f, 0.06f);
   ImGui::PopStyleVar();
   ImGui::PopFont();
   ImGui::SetCursorScreenPos(back);

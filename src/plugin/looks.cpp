@@ -9,10 +9,13 @@
 #include "plugin/camera.h"
 #include "plugin/director.h"
 #include "plugin/effects.h"
+#include "plugin/guest.h"
+#include "plugin/quality.h"
 #include "plugin/world.h"
 
 namespace dolly::looks {
 namespace {
+constexpr std::uint32_t kInFrontend = 0x821C6840;  // the script command InFrontend: in the menus outside a level
 Look g_look;
 float g_focus = 5;
 bool g_left = false;  // the game goes on for a few frames after Dolly let go of it
@@ -31,6 +34,13 @@ bool UseLut(const std::string& name, std::string& problem) {
 }  // namespace
 
 const Look& Get() { return g_look; }
+bool Put(const Look& look) {
+  const bool same = look.lut == g_look.lut;
+  const std::string lut = look.lut;
+  g_look = look;
+  if (std::string ignored; !same && !UseLut(lut, ignored)) return g_look.lut.clear(), effects::SetLut(nullptr), false;
+  return true;
+}
 float FocusNow() { return g_focus; }
 
 bool Command(const std::string& line, std::string& reply) {
@@ -90,7 +100,7 @@ bool Command(const std::string& line, std::string& reply) {
   return true;
 }
 
-void Frame(PPCContext& ctx, double clock) {
+void Frame(PPCContext& ctx, double clock, bool world) {
   if (g_left) return;
   effects::Settings s;
   // Switched off, the look leaves the world as it was set.
@@ -98,7 +108,11 @@ void Frame(PPCContext& ctx, double clock) {
   else s.look.world = g_look.world;
   s.focus = g_look.on && g_look.focus;
   s.fog = g_look.world.fog != 0;
-  s.active = s.focus || s.fog || s.look.Grades();
+  // Menus and loading screens have no corners, and nothing on them wants sharpening.
+  if (world) s.crisp = quality::Get().crisp;
+  // Behind some of its menus the game draws a skater and then covers him: his shade would show through.
+  if (world && !guest::Call(ctx, kInFrontend, {}).r3) s.shaded = quality::Get().shade;
+  s.active = s.focus || s.fog || s.shaded > 0 || s.crisp > 0 || s.look.Grades();
   if (s.active) {
     const camera::Shot shot = camera::Current();
     s.fov = shot.fov;

@@ -1,6 +1,7 @@
 #include "ui/art.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -15,7 +16,7 @@ Picture g_pictures[kCount];
 Font g_letters;
 
 constexpr std::uint32_t kPictureType = 0xDAD5E950, kFontType = 0x7E1ABC70, kLast = 0x2CB3EF3B, kLastToo = 0xB524565F;
-constexpr std::uint32_t kNames[kCount] = {
+constexpr std::uint32_t kNames[kRowA] = {
     0x4C33E0C4,  // white panel with scratched edges
     0xF9C30BAE,  // brush stroke that breaks up at its right end
     0x0F1B754D,  // swatch behind a chosen tab
@@ -125,6 +126,62 @@ Picture ReadPicture(std::span<const std::uint8_t> file) {
   return out;
 }
 
+// ---- brushed edges, for what the game only has cut straight
+float Chance(int x, int seed) {
+  std::uint32_t h = static_cast<std::uint32_t>(x) * 0x9E3779B1u ^ static_cast<std::uint32_t>(seed) * 0x85EBCA6Bu;
+  h = (h ^ h >> 15) * 0x2C1B3C6Du, h = (h ^ h >> 12) * 0x297A2D39u;
+  return static_cast<float>((h ^ h >> 15) & 0xFFFF) / 65535.f;
+}
+float Wave(float x, int seed) {
+  const float whole = std::floor(x), t = x - whole, s = t * t * (3 - 2 * t);
+  return Chance(static_cast<int>(whole), seed) * (1 - s) + Chance(static_cast<int>(whole) + 1, seed) * s;
+}
+float Rise(float from, float to, float x) {
+  const float t = std::clamp((x - from) / (to - from), 0.f, 1.f);
+  return t * t * (3 - 2 * t);
+}
+// How much paint there is this far from an end, along bristle y.
+float Bristles(float d, float y, int seed, float reach) {
+  const float end = reach * (0.10f + 0.62f * Wave(y / 13, seed) + 0.28f * Wave(y / 2.6f, seed + 1));
+  const float bare = Rise(0.56f, 0.72f, Wave(y / 1.9f, seed + 2)) * (1 - Rise(0, reach * 2.2f, d - end)) * 0.75f;
+  return Rise(0, 9, d - end) * (1 - bare);
+}
+Picture Brushed(const Picture& paper, int seed) {
+  constexpr int w = 960, h = 80;
+  Picture out{w, h, std::vector<std::uint32_t>(static_cast<std::size_t>(w) * h)};
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      std::uint32_t p = 0xFFFFFFFF;
+      if (paper) {
+        const float u = std::clamp((x + 0.5f) * paper.width / w - 0.5f, 0.f, paper.width - 1.f), v = std::clamp((y + 0.5f) * paper.height / h - 0.5f, 0.f, paper.height - 1.f);
+        const int x0 = static_cast<int>(u), y0 = static_cast<int>(v), x1 = std::min(x0 + 1, paper.width - 1), y1 = std::min(y0 + 1, paper.height - 1);
+        const auto at = [&](int px, int py, int k) { return static_cast<float>(paper.pixels[static_cast<std::size_t>(py) * paper.width + px] >> k & 255); };
+        p = 0;
+        for (int k = 0; k < 32; k += 8) {
+          const float up = at(x0, y0, k) + (at(x1, y0, k) - at(x0, y0, k)) * (u - x0), down = at(x0, y1, k) + (at(x1, y1, k) - at(x0, y1, k)) * (u - x0);
+          p |= static_cast<std::uint32_t>(up + (down - up) * (v - y0) + 0.5f) << k;
+        }
+      }
+      const float fx = static_cast<float>(x), fy = static_cast<float>(y);
+      const float top = 1 + 4.5f * Wave(fx / 70, seed + 10) + 1.6f * Wave(fx / 6, seed + 11), low = 1 + 4.5f * Wave(fx / 55, seed + 12) + 1.6f * Wave(fx / 7, seed + 13);
+      const float cover = Rise(-1.5f, 3, fy - top) * Rise(-1.5f, 3, h - 1 - fy - low) * Bristles(fx, fy, seed + 20, 34) * Bristles(w - 1 - fx, fy, seed + 30, 46);
+      out.pixels[static_cast<std::size_t>(y) * w + x] = (p & 0xFFFFFF) | static_cast<std::uint32_t>((p >> 24) * cover + 0.5f) << 24;
+    }
+  return out;
+}
+// One short stroke downwards.
+Picture Dab() {
+  constexpr int w = 24, h = 96;
+  Picture out{w, h, std::vector<std::uint32_t>(w * h)};
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      const float fx = static_cast<float>(x), fy = static_cast<float>(y), side = 3 + 3 * Wave(fy / 15, 71) + 1.5f * Wave(fy / 3, 72), other = 3 + 3 * Wave(fy / 12, 73) + 1.5f * Wave(fy / 3, 74);
+      const float ends = Rise(0, 10, fy - 9 * Wave(fx / 3, 75)) * Rise(0, 10, h - 1 - fy - 12 * Wave(fx / 3, 76));
+      out.pixels[y * w + x] = 0xFFFFFF | static_cast<std::uint32_t>(255 * ends * Rise(-1.5f, 2, fx - side) * Rise(-1.5f, 2, w - 1 - fx - other)) << 24;
+    }
+  return out;
+}
+
 Font ReadFont(std::span<const std::uint8_t> file) {
   constexpr std::size_t kMap = 12, kGlyphs = 0x2009C, kTexture = 0x28000;
   Font f;
@@ -166,9 +223,11 @@ void Load(const std::filesystem::path& game_data) {
   const Bytes data = Unpack(packed / "ZONES" / "global.pab.xen");
   pictures.insert(pictures.end(), data.begin(), data.end());
   Each(pictures, kPictureType, [](std::uint32_t name, std::span<const std::uint8_t> file) {
-    for (int i = 0; i < kCount; ++i)
+    for (int i = 0; i < kRowA; ++i)
       if (kNames[i] == name && !g_pictures[i]) g_pictures[i] = ReadPicture(file);
   });
+  for (int i = 0; i < 3; ++i) g_pictures[kRowA + i] = Brushed(g_pictures[kRow], 100 * i + 7);
+  g_pictures[kTick] = Dab();
 }
 const Picture& Get(Id id) { return g_pictures[id]; }
 const Font& Letters() { return g_letters; }

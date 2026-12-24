@@ -11,7 +11,9 @@ struct Picture {
   explicit operator bool() const { return !pixels.empty(); }
 };
 enum Id {
-  kPanel, kHeader, kSwatch, kScribble, kRow, kStroke, kLane, kLogo, kStar, kBlack, kSky, kCount
+  kPanel, kHeader, kSwatch, kScribble, kRow, kStroke, kLane, kLogo, kStar, kBlack, kSky,
+  // Made from the paper strip, with the ends and edges a dry brush leaves.
+  kRowA, kRowB, kRowC, kTick, kCount
 };
 struct Glyph {
   int x = 0, y = 0, width = 0, height = 0, ascent = 0;
