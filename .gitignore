@@ -1,0 +1,9 @@
+/build/
+/docs/
+/local/
+*.log
+*.iso
+*.xex
+*.spv
+*.csv
+*.dmp
