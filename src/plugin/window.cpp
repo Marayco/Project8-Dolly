@@ -20,6 +20,7 @@ std::recursive_mutex g_lock;  // guards everything below; Windows calls back int
 Input g_input;
 Mode g_mode;
 bool g_looking = false;
+bool g_ports = false;  // one of the port's own menus may be open and need the pointer
 POINT g_anchor{};  // where the pointer is held while looking, in window pixels
 POINT g_before{};  // where it was on the screen before that
 bool g_taken[256] = {};  // keys whose first press Dolly took
@@ -56,6 +57,13 @@ void ShowPointer() {
   SetCursor(LoadCursorW(nullptr, shape));
 }
 
+// Only Dolly's menu needs the pointer; without it, it would sit in the picture until the mouse moves. Needs the lock.
+bool Hidden(HWND window) { return g_looking || (!g_mode.menu && !g_ports && GetFocus() == window); }
+void UpdatePointer(HWND window) {
+  if (Hidden(window)) SetCursor(nullptr);
+  else if (g_mode.menu) ShowPointer();
+}
+
 void Push(Event e);
 
 // Starts and ends looking on the window's own thread, where the pointer may be hidden. True when it changed. Needs the lock.
@@ -81,7 +89,7 @@ bool UpdateLook(HWND window) {
       ClientToScreen(window, &g_before);
     }
     SetCursorPos(g_before.x, g_before.y);
-    ShowPointer();
+    UpdatePointer(window);
   }
   return true;
 }
@@ -101,8 +109,9 @@ bool Handle(HWND window, UINT message, WPARAM w, LPARAM l) {
   std::lock_guard lock(g_lock);
   const bool ours = g_mode.menu || g_mode.keys;
   if (message == g_wake) {
-    // The game hides the pointer, and Windows would not ask again before the mouse moves.
-    if (!UpdateLook(window) && g_mode.menu && !g_looking) ShowPointer();
+    // Windows would not ask for the pointer again before the mouse moves.
+    if (g_mode.menu) g_ports = false;
+    if (!UpdateLook(window)) UpdatePointer(window);
     return true;
   }
   switch (message) {
@@ -112,6 +121,7 @@ bool Handle(HWND window, UINT message, WPARAM w, LPARAM l) {
     case WM_SYSKEYUP: {
       const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
       if (w > 255) return false;
+      if (down && !g_mode.menu && GameKeeps(static_cast<int>(w))) g_ports = true;
       const bool system = message == WM_SYSKEYDOWN && (w == VK_F4 || w == VK_RETURN || w == VK_TAB || w == VK_ESCAPE);  // with Alt
       if (w == VK_CONTROL || w == VK_SHIFT || w == VK_MENU) g_input.held[w] = down;  // also with Dolly closed, for what is pressed with them
       const int with = (g_input.held[VK_CONTROL] ? 1 : 0) + (g_input.held[VK_SHIFT] ? 2 : 0) + (g_input.held[VK_MENU] ? 4 : 0);
@@ -182,9 +192,8 @@ bool Handle(HWND window, UINT message, WPARAM w, LPARAM l) {
       return true;
     }
     case WM_SETCURSOR:
-      if (LOWORD(l) != HTCLIENT || !(g_mode.menu || g_looking)) return false;
-      if (g_looking) SetCursor(nullptr);
-      else ShowPointer();
+      if (LOWORD(l) != HTCLIENT || !(g_mode.menu || Hidden(window))) return false;
+      UpdatePointer(window);
       return true;
     case WM_KILLFOCUS:
       for (bool& held : g_input.held) held = false;
