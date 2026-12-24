@@ -139,6 +139,22 @@ std::string Describe() {
   return text;
 }
 
+Status Get() { return {g_recording, g_playing, g_paused, g_loop, g_use_path, g_clock, g_take.length(), g_take.frames(), g_rate, &g_path, g_note}; }
+
+std::vector<std::string> Names(const char* folder) {
+  std::vector<std::string> names;
+  std::filesystem::path any;
+  std::string problem;
+  std::error_code error;
+  if (!FileFor(folder, "any", L"", any, problem)) return names;
+  for (const auto& f : std::filesystem::directory_iterator(any.parent_path(), error))
+    if (const std::wstring name = f.path().stem().wstring(); f.path().extension() == (std::string(folder) == "takes" ? L".take" : L".path") &&
+                                                             std::all_of(name.begin(), name.end(), [](wchar_t c) { return c < 128; }))
+      std::transform(name.begin(), name.end(), std::back_inserter(names.emplace_back()), [](wchar_t c) { return static_cast<char>(c); });
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
 bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
   std::istringstream in(line);
   std::string word, sub;
@@ -208,7 +224,8 @@ bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
         if (sub == "aim") r.aim = v == "lookat" ? Aim::LookAt : Aim::Free;
         if (sub == "frame") r.frame = v == "follow" ? Frame::Follow : Frame::World;
       }
-      if (ok) ChangeRules(r);
+      if (ok && r.frame != g_path.rules().frame && !g_path.keys().empty() && !g_take.frames()) problem = "Open the take first. The keys need it to know where the skater is.";
+      else if (ok) ChangeRules(r);
       else problem = "path save, load, clear, undo, redo, show, aim free|lookat, frame world|follow, look x y z";
     }
   } else if (word == "key") {
@@ -217,12 +234,24 @@ bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
       // The view on screen becomes a key at the playhead.
       const camera::Shot s = camera::Current();
       Key k{g_clock, s.position, s.angles, s.fov, Ease::Smooth};
+      for (const Key& old : g_path.keys())
+        if (std::fabs(old.time - k.time) < 0.01) k.ease = old.ease;
       std::string ease;
       if (!g_playing) problem = "Play or pause a take first; keys sit on its timeline.";
       else if ((in >> ease) && !ParseEase(ease, k.ease)) problem = "ease is smooth, linear, in, out, inout or hold";
       else {
         if (g_path.rules().frame == Frame::Follow) k.position = k.position - g_pose.root();
         g_path.Set(k);
+      }
+    } else if (sub == "update") {
+      const camera::Shot s = camera::Current();
+      if (!number(n) || n < 0 || n >= static_cast<int>(g_path.keys().size())) problem = "there is no such key";
+      else {
+        Key k = g_path.keys()[n];
+        k.position = g_path.rules().frame == Frame::Follow ? s.position - g_pose.root() : s.position;
+        k.angles = s.angles;
+        k.fov = s.fov;
+        g_path.Edit(n, k);
       }
     } else if (sub == "del") {
       if (!number(n) || !g_path.Remove(n)) problem = "there is no such key";
@@ -234,7 +263,7 @@ bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
       if (!number(n) || n < 0 || n >= static_cast<int>(g_path.keys().size())) problem = "there is no such key";
       else if (k = g_path.keys()[n]; !(in >> ease) || !ParseEase(ease, k.ease)) problem = "ease is smooth, linear, in, out, inout or hold";
       else g_path.Edit(n, k);
-    } else problem = "key set, del, move or ease";
+    } else problem = "key set, update, del, move or ease";
   } else {
     return false;
   }
@@ -242,17 +271,7 @@ bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
   return true;
 }
 
-void ToggleRecording(PPCContext& ctx) {
-  std::string problem;
-  if (g_recording) g_recording = false;
-  else if (!StartRecording(ctx, problem)) g_note = problem;
-}
 
-void TogglePlayback(PPCContext& ctx) {
-  std::string problem;
-  if (g_playing) g_playing = false;
-  else if (!StartPlayback(ctx, problem)) g_note = problem;
-}
 
 bool WantsPad() { return g_playing; }
 

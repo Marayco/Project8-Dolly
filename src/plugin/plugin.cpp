@@ -1,5 +1,6 @@
 // Dolly's in-game half: attaches to the title, hooks one drawn frame, and answers commands.
 #include <windows.h>
+#include <shellapi.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -19,12 +20,19 @@
 #include "plugin/director.h"
 #include "plugin/guest.h"
 #include "plugin/input.h"
+#include "plugin/overlay.h"
 #include "plugin/pipe.h"
+#include "plugin/window.h"
+#include "ui/art.h"
+#include "ui/menu.h"
 
 namespace {
 namespace guest = dolly::guest;
 namespace camera = dolly::camera;
 namespace input = dolly::input;
+namespace overlay = dolly::overlay;
+namespace ui = dolly::ui;
+namespace window = dolly::window;
 namespace director = dolly::director;
 
 constexpr std::uint32_t kDrawFrame = 0x822FA7F8;  // particles, world, then the 2D layer
@@ -86,9 +94,12 @@ HANDLE g_leave = nullptr;
 // ---- state used only on the title's thread
 kinhook::hooks::InlineHook g_draw_hook, g_hud_hook;
 bool g_hide_hud = false, g_frozen = false;
-float g_speed = 1;
-std::uint16_t g_last_buttons = 0;
-unsigned g_last_keys = 0;
+float g_speed = 1, g_fly_speed = 6;
+bool g_menu = false;
+bool g_flying = false;   // with the menu up, the mouse turns the camera instead of moving the pointer
+bool g_clean = false;    // F2: nothing is drawn on the picture
+bool g_undoing = false;  // Z went down with Ctrl, so it does not roll the camera
+bool g_turning = false;  // the right mouse button is held in the picture
 LARGE_INTEGER g_last_time{}, g_frequency{};
 std::uint64_t g_frames = 0;
 #ifdef DOLLY_DEV
@@ -104,31 +115,98 @@ void SetFree(PPCContext& ctx, bool on) {
   }
 }
 
-bool GameHasFocus() {
-  DWORD pid = 0;
-  GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-  return pid == GetCurrentProcessId();
+void Hide() {
+  g_menu = g_flying = g_turning = false;
+  ui::Closed();
+}
+// F8 opens straight into the free camera, and closing it gives the title its own camera back.
+std::string Execute(PPCContext& ctx, const std::string& line);
+void SetMenu(PPCContext& ctx, bool on) {
+  if (!on && g_menu) Hide();
+  if (!on && director::Get().playing) Execute(ctx, "play 0");
+  g_menu = g_flying = on;
+  g_clean = g_turning = false;
+  SetFree(ctx, on);
 }
 
-void Hotkeys(PPCContext& ctx, const input::Pad& pad) {
-  const std::uint16_t pressed = pad.buttons & ~g_last_buttons;
-  // Both sticks is Nail the Trick in this game, so the camera takes Back and Y together.
-  constexpr std::uint16_t kToggle = input::kBack | input::kY;
-  const bool toggle = (pad.buttons & kToggle) == kToggle && (g_last_buttons & kToggle) != kToggle;
-  g_last_buttons = pad.buttons;
-  unsigned keys = 0;
-  if (GameHasFocus())
-    for (int i = 0; const int vk : {VK_F2, VK_F6, VK_F8, VK_F11, VK_F12}) keys |= (GetAsyncKeyState(vk) < 0 ? 1u : 0u) << i++;
-  const unsigned down = keys & ~g_last_keys;
-  g_last_keys = keys;
-  if (toggle || (down & 1)) SetFree(ctx, !camera::Free());
-  if ((down & 2) || (camera::Free() && (pressed & input::kB))) {
-    g_frozen = !g_frozen;
-    ApplySpeed(ctx);
+
+ui::Stage StageNow(PPCContext& ctx) {
+  ui::Stage s;
+  s.open = g_menu;
+  s.frozen = g_frozen;
+  s.hud = !g_hide_hud;
+  s.flying = g_menu && g_flying && camera::Free();
+  s.looking = g_turning;
+  s.clean = g_clean;
+  s.speed = g_speed;
+  s.fly_speed = g_fly_speed;
+  s.run = [&ctx](const std::string& line) { return Execute(ctx, line); };
+  return s;
+}
+
+// The keyboard and mouse, once a frame. The controller stays with the skater.
+void Controls(PPCContext& ctx, const window::Input& in, const overlay::Focus& focus, float seconds) {
+  const ui::Stage stage = StageNow(ctx);
+  const bool working = g_menu || g_clean || camera::Free();
+  const bool ctrl = in.held[VK_CONTROL], shift = in.held[VK_SHIFT];
+  camera::Flight fly;
+  for (const window::Event& e : in.events) {
+    if (e.type == window::Event::kButton && e.code == 1) {
+      g_turning = e.down && g_menu && !g_flying && !focus.mouse;
+      if (g_turning && !camera::Free()) SetFree(ctx, true);
+    }
+    // A click means they want the pointer.
+    if (e.type == window::Event::kButton && e.code == 0 && e.down && stage.flying) g_flying = false;
+    if (e.type == window::Event::kBlur) g_turning = g_undoing = false;
+    if (e.type == window::Event::kKey && e.code == 'Z' && !e.repeat) g_undoing = e.down && ctrl;
+    if (e.type == window::Event::kWheel && !focus.mouse) fly.zoom += e.y;
+    if (e.type != window::Event::kKey || !e.down) continue;
+    const director::Status d = director::Get();
+    if (working && !focus.typing) {
+      if (e.code == VK_LEFT) ui::Scrub(stage, d.clock - (shift ? 1.0 : 1 / 60.0));
+      if (e.code == VK_RIGHT) ui::Scrub(stage, d.clock + (shift ? 1.0 : 1 / 60.0));
+    }
+    if (e.repeat) continue;
+    switch (e.code) {
+      case VK_F2:  // the free camera with nothing on the picture
+        if (g_menu) Hide(), g_clean = true;
+        else SetFree(ctx, g_clean = !camera::Free());
+        if (!g_clean && d.playing && d.paused) Execute(ctx, "play 0");  // or the skater would stay stuck in the take
+        break;
+      case VK_F6: Execute(ctx, g_frozen ? "freeze 0" : "freeze 1"); break;
+      case VK_F8: SetMenu(ctx, !g_menu); break;
+      case VK_F11: ui::Run(stage, d.recording ? "rec 0" : "rec 1"); break;
+      case VK_F12: ui::Run(stage, d.playing ? "play 0" : "play 1"); break;
+    }
+    if (!working || focus.typing) continue;
+    switch (e.code) {
+      case VK_ESCAPE: if (g_menu) SetMenu(ctx, false); break;
+      case VK_TAB:
+        if (!g_menu) break;
+        g_flying = !stage.flying;
+        if (g_flying) SetFree(ctx, true);
+        else if (window::PointerLocked()) ui::Say("The game holds the mouse. Turn off mouse control in its launcher to use the menu.");
+        break;
+      case VK_SPACE: if (d.playing) Execute(ctx, d.paused ? "pause 0" : "pause 1"); break;
+      case VK_HOME: ui::Scrub(stage, 0); break;
+      case VK_END: ui::Scrub(stage, d.length); break;
+      case 'K': ui::AddKey(stage); break;
+      case 'Z': if (ctrl) ui::Run(stage, shift ? "path redo" : "path undo"); break;
+      case 'Y': if (ctrl) ui::Run(stage, "path redo"); break;
+    }
   }
-  if (down & 8) director::ToggleRecording(ctx);
-  if (down & 16) director::TogglePlayback(ctx);
-  if ((down & 4) || (camera::Free() && !(pad.buttons & input::kBack) && (pressed & input::kY))) g_hide_hud = !g_hide_hud;
+  if (!g_menu) g_turning = false;
+  if (g_clean && !camera::Free() && !director::Get().playing) g_clean = false;  // back to plain skating
+  if (!focus.typing) {
+    const auto axis = [&](int plus, int minus) { return (in.held[plus] ? 1.f : 0.f) - (in.held[minus] ? 1.f : 0.f); };
+    fly.move = {axis('D', 'A'), axis('E', 'Q'), axis('W', 'S')};
+    if (!ctrl && !g_undoing) fly.roll = axis('C', 'Z');
+  }
+  fly.look_x = in.look_x;
+  fly.look_y = in.look_y;
+  fly.speed = g_fly_speed * (shift ? 4.f : 1.f) * (ctrl ? 0.2f : 1.f);
+  camera::Fly(fly, seconds);
+  window::Set({g_menu, camera::Free() && (!g_menu || g_flying || g_turning), g_menu || g_clean || camera::Free()});
 }
 
 void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
@@ -138,10 +216,11 @@ void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
   g_last_time = now;
   ++g_frames;
   RunJobs(ctx);
-  const input::Pad pad = input::Read();
-  Hotkeys(ctx, pad);
-  input::KeepFromGame(camera::Free() || director::WantsPad());
-  camera::Fly(pad, seconds);
+  const window::Input in = window::Take();
+  const bool signs = ui::HasSigns();
+  const overlay::Focus focus = overlay::Frame(in, seconds, g_menu || signs, [&](float scale) { ui::Draw(StageNow(ctx), scale); });
+  Controls(ctx, in, focus, seconds);
+  input::KeepFromGame(director::WantsPad());
   camera::Shot title;
   float game_seconds = 0;
   guest::ReadFloat(kFrameSeconds, game_seconds);
@@ -211,6 +290,47 @@ std::string StartTrace(std::uint32_t function, int calls, std::uint32_t match) {
 }
 #endif
 
+// One command, on the title's thread: from the menu, a key or the pipe.
+std::string Execute(PPCContext& ctx, const std::string& line) {
+  std::istringstream in(line);
+  std::string word;
+  in >> word;
+  if (word == "state") return Describe(ctx);
+  if (word == "free" || word == "freeze" || word == "hud" || word == "menu") {
+    int on = 0;
+    if (!(in >> on)) return "error: say 0 or 1";
+    if (word == "free") SetFree(ctx, on != 0);
+    if (word == "hud") g_hide_hud = !on;
+    if (word == "menu") SetMenu(ctx, on != 0);
+    if (word == "freeze") {
+      g_frozen = on != 0;
+      ApplySpeed(ctx);
+    }
+    return Describe(ctx);
+  }
+  if (word == "speed") {
+    float v = 1;
+    if (!(in >> v) || !(v > 0.f && v <= 4.f)) return "error: speed is 0.01 to 4";
+    g_speed = v;
+    ApplySpeed(ctx);
+    return Describe(ctx);
+  }
+  if (word == "flyspeed") {
+    float v = 0;
+    if (!(in >> v) || !(v >= 0.1f && v <= 100.f)) return "error: flying speed is 0.1 to 100 metres a second";
+    g_fly_speed = v;
+    return Describe(ctx);
+  }
+  if (word == "place") {
+    camera::Shot s;
+    if (!(in >> s.position.x >> s.position.y >> s.position.z >> s.angles.yaw >> s.angles.pitch >> s.angles.roll >> s.fov)) return "error: place x y z yaw pitch roll fov";
+    camera::Place(s);
+    return Describe(ctx);
+  }
+  std::string reply;
+  return director::Command(ctx, line, reply) ? reply : std::string("error: unknown command");
+}
+
 std::string Command(const std::string& line) {
   std::istringstream in(line);
   std::string word;
@@ -221,44 +341,29 @@ std::string Command(const std::string& line) {
       director::Leave();
       input::KeepFromGame(false);
       g_speed = 1;
-      g_frozen = g_hide_hud = false;
+      g_frozen = g_hide_hud = g_clean = false;
+      Hide();
       ApplySpeed(ctx);
       return std::string("Dolly is leaving the game.");
     });
     SetEvent(g_leave);
     return left;
   }
-  if (word == "state") return OnTitleThread(Describe);
-  if (word == "free" || word == "freeze" || word == "hud") {
-    int on = 0;
-    if (!(in >> on)) return "error: say 0 or 1";
-    return OnTitleThread([=](PPCContext& ctx) {
-      if (word == "free") SetFree(ctx, on != 0);
-      if (word == "hud") g_hide_hud = !on;
-      if (word == "freeze") {
-        g_frozen = on != 0;
-        ApplySpeed(ctx);
-      }
-      return Describe(ctx);
-    });
+#ifdef DOLLY_DEV
+  // Keyboard and mouse as if from Windows, and a picture with the menu in it, for tests on a desktop nobody sees.
+  if (word == "key!" || word == "button!" || word == "wheel!" || word == "mouse!" || word == "type!") {
+    int a = 0, b = 0;
+    in >> a >> b;
+    static LPARAM at = 0;
+    if (word == "key!") window::Post(b ? WM_KEYDOWN : WM_KEYUP, a, 0);
+    if (word == "type!") window::Post(WM_CHAR, a, 0);
+    if (word == "mouse!") window::Post(WM_MOUSEMOVE, 0, at = MAKELPARAM(a, b));
+    if (word == "button!") window::Post((a ? WM_RBUTTONDOWN : WM_LBUTTONDOWN) + !b, 0, at);
+    if (word == "wheel!") window::Post(WM_MOUSEWHEEL, MAKEWPARAM(0, a * WHEEL_DELTA), at);
+    return "ok";
   }
-  if (word == "speed") {
-    float v = 1;
-    if (!(in >> v) || !(v > 0.f && v <= 4.f)) return "error: speed is 0.01 to 4";
-    return OnTitleThread([=](PPCContext& ctx) {
-      g_speed = v;
-      ApplySpeed(ctx);
-      return Describe(ctx);
-    });
-  }
-  if (word == "place") {
-    camera::Shot s;
-    if (!(in >> s.position.x >> s.position.y >> s.position.z >> s.angles.yaw >> s.angles.pitch >> s.angles.roll >> s.fov)) return "error: place x y z yaw pitch roll fov";
-    return OnTitleThread([=](PPCContext& ctx) {
-      camera::Place(s);
-      return Describe(ctx);
-    });
-  }
+  if (word == "shot!") return overlay::Shot(line.substr(6)) ? "ok" : "error: no picture";
+#endif
 #ifdef DOLLY_DEV
   if (word == "peek") {
     std::uint32_t at = 0;
@@ -316,10 +421,7 @@ std::string Command(const std::string& line) {
     });
   }
 #endif
-  return OnTitleThread([=](PPCContext& ctx) {
-    std::string reply;
-    return director::Command(ctx, line, reply) ? reply : std::string("error: unknown command");
-  });
+  return OnTitleThread([=](PPCContext& ctx) { return Execute(ctx, line); });
 }
 
 bool Hook(kinhook::hooks::InlineHook& hook, const char* name, std::uint32_t function, guest::Func detour) {
@@ -358,6 +460,21 @@ bool AttachToTitle() {
   return g_thread_hook.Remove().ok() && guest::Attached();
 }
 
+// The folder the port was told to run, or where its launcher puts the files.
+std::filesystem::path GameData() {
+  std::filesystem::path found;
+  int count = 0;
+  if (LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &count)) {
+    constexpr std::wstring_view name = L"--game_data_root=";
+    for (int i = 1; i < count; ++i)
+      if (std::wstring_view(args[i]).starts_with(name)) found = args[i] + name.size();
+    LocalFree(args);
+  }
+  wchar_t local[MAX_PATH];
+  if (found.empty() && GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH)) found = std::filesystem::path(local) / L"project8native" / L"game";
+  return found;
+}
+
 DWORD WINAPI Main(void* self) {
   wchar_t path[MAX_PATH];
   GetModuleFileNameW(static_cast<HMODULE>(self), path, MAX_PATH);
@@ -372,18 +489,36 @@ DWORD WINAPI Main(void* self) {
     Log("refused: could not attach to the title");
     return 1;
   }
-  const auto commands = guest::ScriptCommands();
+  // Dolly may be loaded while the game is still starting.
+  auto commands = guest::ScriptCommands();
+  for (int i = 0; i < 240 && commands.size() != 1521; ++i) Sleep(500), commands = guest::ScriptCommands();
   Log("attached, %zu script commands", commands.size());
   if (commands.size() != 1521) {
     Log("refused: the title is not the supported disc version");
     return 1;
   }
+  dolly::art::Load(GameData());
+  Log("menu: the game's letters %s", dolly::art::Letters() ? "read" : "not found, using Windows'");
+  std::string problem;
+  bool drawing = false;
+  for (int i = 0; i < 120 && !(drawing = window::Install() && overlay::Install(problem)); ++i) Sleep(500);
+  if (!drawing) {
+    Log("refused: %s", problem.empty() ? "the game has no window" : problem.c_str());
+    window::Remove();
+    overlay::Remove();
+    return 1;
+  }
   if (!input::Install() || !Hook(g_hud_hook, "hud", kDrawHud, DrawHud) || !Hook(g_draw_hook, "frame", kDrawFrame, DrawFrame)) {
     Log("refused: a hook did not install");
+    (void)g_hud_hook.Remove();
+    input::Remove();
+    window::Remove();
+    overlay::Remove();
     return 1;
   }
   g_leave = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   dolly::pipe::Start(Command);
+  ui::Say("Press [F8] for Dolly");
   Log("ready");
   WaitForSingleObject(g_leave, INFINITE);
   dolly::pipe::Stop();
@@ -393,9 +528,10 @@ DWORD WINAPI Main(void* self) {
     if (t.function) (void)t.hook.Remove();
 #endif
   const auto frame = g_draw_hook.Remove(), hud = g_hud_hook.Remove();
-  Log("left: frame hook %s, hud hook %s", frame.ok() ? "removed" : frame.detail.c_str(), hud.ok() ? "removed" : hud.detail.c_str());
+  const bool window_free = window::Remove(), picture_free = overlay::Remove();
+  Log("left: frame hook %s, hud hook %s, window %d, picture %d", frame.ok() ? "removed" : frame.detail.c_str(), hud.ok() ? "removed" : hud.detail.c_str(), window_free, picture_free);
   std::fclose(g_log);
-  if (!frame.ok() || !hud.ok()) return 1;  // still in use somewhere, so the code has to stay
+  if (!frame.ok() || !hud.ok() || !window_free || !picture_free) return 1;  // still in use somewhere, so the code has to stay
   Sleep(500);  // the import hook's last caller may still be on its way out
   FreeLibraryAndExitThread(static_cast<HMODULE>(self), 0);
 }

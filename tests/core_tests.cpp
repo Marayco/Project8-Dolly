@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "core/inflate.h"
 #include "core/path.h"
 #include "core/take.h"
 
@@ -15,7 +16,30 @@ static bool Near(Vec3 a, Vec3 b, float e = 1e-3f) { return Length(a - b) <= e; }
 
 static Key K(double t, Vec3 p, Angles a = {}, float fov = 60, Ease e = Ease::Smooth) { return {t, p, a, fov, e}; }
 
+static void TestInflate() {
+  // Made with zlib: one run with the built-in codes, one with its own, one stored as it is.
+  const std::vector<std::uint8_t> fixed{203, 206, 76, 206, 78, 203, 201, 44, 80, 200, 134, 50, 0};
+  const std::vector<std::uint8_t> own{53, 144, 129, 17, 192, 32, 8, 3, 23, 98, 169, 4, 194, 254, 35, 52, 193, 171, 122, 173, 202, 135, 128, 0, 138, 132, 7, 27, 187, 64, 55, 177, 57, 67, 251, 111, 138, 24, 202, 128, 41, 19, 254, 77, 97, 27, 228, 224, 137, 3, 82, 22, 139, 134, 21, 78, 114, 132, 44, 43, 59, 178, 50, 53, 115, 25, 178, 124, 44, 19, 153, 43, 142, 37, 147, 123, 36, 229, 220, 53, 119, 137, 183, 205, 40, 24, 26, 244, 69, 93, 196, 218, 239, 28, 238, 3, 253, 92, 66, 207, 196, 164, 205, 181, 85, 1, 94, 46, 209, 110, 238, 68, 235, 246, 78, 43, 157, 233, 166, 106, 87, 52, 204, 123, 92, 227, 41, 118, 83, 68, 58, 214, 240, 3};
+  std::vector<std::uint8_t> out;
+  CHECK(Inflate(fixed, out) && std::string(out.begin(), out.end()) == "kickflip kickflip");
+  CHECK(Inflate(own, out) && out.size() == 300);
+  std::uint32_t sum = 0;
+  for (const std::uint8_t b : out) sum = sum * 31 + b;
+  CHECK(sum == 3256529836u);
+  CHECK(Inflate({1, 3, 0, 252, 255, 'a', 'b', 'c'}, out) && std::string(out.begin(), out.end()) == "abc");
+  // Broken files fail, whatever they hold.
+  for (std::size_t n = 0; n < own.size(); ++n) CHECK(!Inflate({own.begin(), own.begin() + static_cast<std::ptrdiff_t>(n)}, out));
+  for (std::size_t i = 0; i < own.size(); ++i) {
+    std::vector<std::uint8_t> bad = own;
+    bad[i] ^= 0x55;
+    Inflate(bad, out, 100000);
+    CHECK(out.size() <= 100000);
+  }
+  CHECK(!Inflate(own, out, 299));
+}
+
 int main() {
+  TestInflate();
   // Angles and bases agree, stay orthonormal and right-handed.
   for (float y = -3; y <= 3; y += 0.5f)
     for (float p = -1.4f; p <= 1.4f; p += 0.35f)

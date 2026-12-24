@@ -3,7 +3,6 @@
 #include <cstdint>
 
 #include "core/math.h"
-#include "plugin/input.h"
 
 namespace dolly::camera {
 struct Shot {
@@ -15,7 +14,14 @@ void SetFree(bool on);  // starts from the view on screen
 bool Free();
 Shot Current();         // the view last drawn, whoever chose it
 void Place(const Shot& shot);
-void Fly(const input::Pad& pad, float seconds);
+struct Flight {
+  Vec3 move;                       // right, up and forward, -1 to 1
+  float look_x = 0, look_y = 0;    // mouse counts, right and down
+  float roll = 0;                  // -1 to 1, clockwise
+  float zoom = 0;                  // wheel steps, positive goes in
+  float speed = 6;                 // metres a second
+};
+void Fly(const Flight& flight, float seconds);
 
 // Around the title's draw: Observe reads the title's camera, Begin swaps a shot in, End puts the title's values back.
 bool Observe(Shot& title);

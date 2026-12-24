@@ -15,7 +15,8 @@ constexpr std::uint32_t kSavedFrom = 0x70, kSavedSize = 0x78;
 bool g_free = false;
 Shot g_shot, g_drawn;
 Vec3 g_velocity;
-Vec3 g_turn;  // yaw, pitch, roll speed
+Vec3 g_pending;  // yaw and pitch the mouse asked for and the camera has not made yet
+float g_roll = 0, g_zoom = 0;
 std::uint32_t g_camera = 0;
 std::uint8_t g_saved[kSavedSize];
 
@@ -52,28 +53,32 @@ Shot Current() { return g_drawn; }
 void Place(const Shot& shot) {
   g_shot = shot;
   g_velocity = {};
-  g_turn = {};
+  g_pending = {};
+  g_roll = g_zoom = 0;
 }
 
-void Fly(const input::Pad& pad, float seconds) {
+void Fly(const Flight& f, float seconds) {
   if (!g_free) return;
   seconds = std::clamp(seconds, 0.f, 0.1f);
-  const auto held = [&](input::Button b) { return (pad.buttons & b) ? 1.f : 0.f; };
-  // Units are metres. Squared sticks give fine control near the centre.
-  const auto curve = [](float v) { return v * std::fabs(v); };
-  const float speed = 6.f * (held(input::kA) ? 4.f : 1.f) * (held(input::kX) ? 0.2f : 1.f);
-  const float zoom = std::tan(g_shot.fov * kPi / 360.f);  // a long lens turns more slowly
+  constexpr float kPerCount = 0.0024f;  // radians a mouse count turns at 60 degrees
+  const float lens = std::tan(g_shot.fov * kPi / 360.f) / std::tan(kPi / 6);  // a long lens turns more slowly
   const Basis b = ToBasis(g_shot.angles);
-  const Vec3 want = (b.right * curve(pad.lx) + b.back * -curve(pad.ly) + Vec3{0, pad.rt - pad.lt, 0}) * speed;
-  const Vec3 turn = {-curve(pad.rx) * 2.6f * zoom, curve(pad.ry) * 2.0f * zoom, (held(input::kRb) - held(input::kLb)) * 0.8f};
-  const float follow = 1 - std::exp(-seconds / 0.10f);
-  g_velocity = g_velocity + (want - g_velocity) * follow;
-  g_turn = g_turn + (turn - g_turn) * follow;
+  const Vec3 want = (b.right * f.move.x + b.back * -f.move.z + Vec3{0, f.move.y, 0}) * f.speed;
+  // Everything eases towards what the hands ask for, so starts, stops and mouse steps do not show in the picture.
+  const auto ease = [&](float time) { return 1 - std::exp(-seconds / time); };
+  g_velocity = g_velocity + (want - g_velocity) * ease(0.10f);
+  g_pending = g_pending + Vec3{f.look_x * kPerCount * lens, f.look_y * kPerCount * lens, 0};
+  const Vec3 turn = g_pending * ease(0.035f);
+  g_pending = g_pending - turn;
+  g_roll += (f.roll * 0.8f - g_roll) * ease(0.10f);
+  g_zoom += f.zoom * 0.09f;
+  const float zoom = g_zoom * ease(0.08f);
+  g_zoom -= zoom;
   g_shot.position = g_shot.position + g_velocity * seconds;
-  g_shot.angles.yaw += g_turn.x * seconds;
-  g_shot.angles.pitch = std::clamp(g_shot.angles.pitch + g_turn.y * seconds, -1.55f, 1.55f);
-  g_shot.angles.roll += g_turn.z * seconds;
-  g_shot.fov = std::clamp(g_shot.fov * std::exp((held(input::kDown) - held(input::kUp)) * 0.7f * seconds), 5.f, 140.f);
+  g_shot.angles.yaw -= turn.x;
+  g_shot.angles.pitch = std::clamp(g_shot.angles.pitch - turn.y, -1.55f, 1.55f);
+  g_shot.angles.roll += g_roll * seconds;
+  g_shot.fov = std::clamp(g_shot.fov * std::exp(-zoom), 5.f, 140.f);
 }
 
 bool Observe(Shot& title) {

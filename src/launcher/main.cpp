@@ -2,29 +2,35 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <initializer_list>
 #include <string>
+#include <vector>
 
 #include "core/build_check.h"
 
 namespace {
-// The only running copy of the game, or 0 with the reason. Dolly never guesses between two.
-DWORD FindGame(const char*& problem) {
-  DWORD pid = 0;
-  int count = 0;
+bool g_dialogs = false;  // started from a shortcut: problems go into a message box
+
+int Fail(const std::string& text) {
+  if (g_dialogs) MessageBoxA(nullptr, text.c_str(), "Project 8 Dolly", MB_ICONWARNING | MB_SETFOREGROUND);
+  else std::fprintf(stderr, "%s\n", text.c_str());
+  return 1;
+}
+
+std::vector<DWORD> Running(std::initializer_list<const wchar_t*> names) {
+  std::vector<DWORD> pids;
   const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   PROCESSENTRY32W e{sizeof e};
   for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e))
-    if (!_wcsicmp(e.szExeFile, L"thps_p8.exe")) pid = e.th32ProcessID, ++count;
+    for (const wchar_t* name : names)
+      if (!_wcsicmp(e.szExeFile, name)) pids.push_back(e.th32ProcessID);
   CloseHandle(snap);
-  problem = count ? "More than one copy of Project 8 is running. Close one, or name it with --pid." : "Start Project 8 first, then run Dolly.";
-  return count == 1 ? pid : 0;
+  return pids;
 }
-int Fail(const char* text) {
-  std::fprintf(stderr, "%s\n", text);
-  return 1;
-}
+constexpr wchar_t kGame[] = L"thps_p8.exe";
 
 // "Project8Dolly.exe do <command>" sends one command to a loaded Dolly and prints the reply.
 int Send(DWORD pid, int argc, wchar_t** argv) {
@@ -38,24 +44,8 @@ int Send(DWORD pid, int argc, wchar_t** argv) {
   std::fwrite(reply.data(), 1, got, stdout);
   return reply.rfind("error", 0) == 0;
 }
-}  // namespace
 
-int wmain(int argc, wchar_t** argv) {
-  constexpr char kUse[] = "Use: Project8Dolly.exe [--pid <process id>] [do <command>]";
-  DWORD pid = 0;
-  --argc, ++argv;
-  if (argc && !_wcsicmp(argv[0], L"--pid")) {
-    wchar_t* end = nullptr;
-    if (argc > 1) pid = wcstoul(argv[1], &end, 10);
-    if (!pid || *end) return Fail(kUse);
-    argc -= 2, argv += 2;
-  } else {
-    const char* problem = "";
-    if (!(pid = FindGame(problem))) return Fail(problem);
-  }
-  if (argc > 1 && !_wcsicmp(argv[0], L"do")) return Send(pid, argc - 1, argv + 1);
-  if (argc) return Fail(kUse);
-
+int Load(DWORD pid) {
   wchar_t self[MAX_PATH];
   GetModuleFileNameW(nullptr, self, MAX_PATH);
   const std::wstring dll = std::filesystem::path(self).replace_filename(L"dolly.dll").wstring();
@@ -65,7 +55,7 @@ int wmain(int argc, wchar_t** argv) {
   wchar_t exe[MAX_PATH];
   DWORD length = MAX_PATH;
   if (!QueryFullProcessImageNameW(game, 0, exe, &length)) return Fail("Dolly could not find the game folder.");
-  if (const std::string problem = dolly::BuildProblem(std::filesystem::path(exe).parent_path()); !problem.empty()) return Fail(problem.c_str());
+  if (const std::string problem = dolly::BuildProblem(std::filesystem::path(exe).parent_path()); !problem.empty()) return Fail(problem);
   const SIZE_T bytes = (dll.size() + 1) * sizeof(wchar_t);
   void* remote = VirtualAllocEx(game, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
   if (!remote || !WriteProcessMemory(game, remote, dll.c_str(), bytes, nullptr)) return Fail("Dolly could not write to the game.");
@@ -77,6 +67,59 @@ int wmain(int argc, wchar_t** argv) {
   GetExitCodeThread(thread, &module);
   if (finished) VirtualFreeEx(game, remote, 0, MEM_RELEASE);
   if (!finished || !module) return Fail("The game did not load dolly.dll.");
+  CloseHandle(thread);
+  CloseHandle(game);
+  return 0;
+}
+
+// "Project8Dolly.exe --game <folder>": starts the game through the port's own launcher and joins it, then leaves with the last one.
+int Play(const std::filesystem::path& folder) {
+  g_dialogs = true;
+  FreeConsole();
+  if (!CreateMutexW(nullptr, TRUE, L"Project8Dolly-Play") || GetLastError() == ERROR_ALREADY_EXISTS) return 0;  // already waiting
+  if (const std::string problem = dolly::BuildProblem(folder); !problem.empty()) return Fail(problem);
+  std::vector<DWORD> joined;
+  if (Running({kGame}).empty()) {
+    std::wstring line = L"\"" + (folder / L"thps_p8_gui.exe").wstring() + L"\" --play";
+    STARTUPINFOW start{sizeof start};
+    PROCESS_INFORMATION made{};
+    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, folder.c_str(), &start, &made)) return Fail("The Project 8 launcher could not be started.");
+    CloseHandle(made.hThread);
+    CloseHandle(made.hProcess);
+  }
+  for (int quiet = 0; quiet < 20; Sleep(500)) {
+    for (const DWORD pid : Running({kGame})) {
+      if (std::find(joined.begin(), joined.end(), pid) != joined.end()) continue;
+      joined.push_back(pid);
+      // A game that already has Dolly answers on its pipe.
+      if (!WaitNamedPipeW((L"\\\\.\\pipe\\Project8Dolly-" + std::to_wstring(pid)).c_str(), 1) && GetLastError() == ERROR_FILE_NOT_FOUND) Load(pid);
+    }
+    quiet = Running({kGame, L"thps_p8_gui.exe", L"thps_p8_launch.exe"}).empty() ? quiet + 1 : 0;
+  }
+  return 0;
+}
+}  // namespace
+
+int wmain(int argc, wchar_t** argv) {
+  constexpr char kUse[] = "Use: Project8Dolly.exe [--pid <process id>] [do <command>]\n     Project8Dolly.exe --game <Project8Native folder>";
+  --argc, ++argv;
+  if (argc == 2 && !_wcsicmp(argv[0], L"--game")) return Play(argv[1]);
+  DWORD pid = 0;
+  if (argc && !_wcsicmp(argv[0], L"--pid")) {
+    wchar_t* end = nullptr;
+    if (argc > 1) pid = wcstoul(argv[1], &end, 10);
+    if (!pid || *end) return Fail(kUse);
+    argc -= 2, argv += 2;
+  } else {
+    // Dolly never guesses between two games.
+    const auto games = Running({kGame});
+    if (games.empty()) return Fail("Start Project 8 first, then run Dolly.");
+    if (games.size() > 1) return Fail("More than one copy of Project 8 is running. Close one, or name it with --pid.");
+    pid = games[0];
+  }
+  if (argc > 1 && !_wcsicmp(argv[0], L"do")) return Send(pid, argc - 1, argv + 1);
+  if (argc) return Fail(kUse);
+  if (const int failed = Load(pid)) return failed;
   std::puts("Dolly is loaded.");
   return 0;
 }
