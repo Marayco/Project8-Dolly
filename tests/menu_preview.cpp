@@ -14,6 +14,7 @@
 #include "plugin/camera.h"
 #include "plugin/director.h"
 #include "plugin/effects.h"
+#include "plugin/exporter.h"
 #include "plugin/looks.h"
 #include "ui/art.h"
 #include "ui/menu.h"
@@ -41,6 +42,13 @@ namespace dolly::looks {
 const Look& Get() { return g_look; }
 float FocusNow() { return 4; }
 }  // namespace dolly::looks
+namespace dolly::exporter {
+static Settings g_settings;
+static Status g_now;
+const Settings& Get() { return g_settings; }
+Status Now() { return g_now; }
+int Pictures() { return g_status.frames ? 630 : 0; }
+}  // namespace dolly::exporter
 namespace dolly::effects {
 bool DepthSeen() { return true; }
 }  // namespace dolly::effects
@@ -147,6 +155,7 @@ int main(int argc, char** argv) {
   stage.frozen = has("frozen");
   stage.run = [](const std::string&) { return std::string("ok"); };
   if (has("focus")) g_look.focus = true, g_look.on_skater = false, g_look.distance = 3.2f, g_look.aperture = 2, g_look.exposure = 0.4f, g_look.contrast = 0.2f, g_look.lut = "low chase", g_look.bars = 2.39f;
+  if (has("exporting")) dolly::exporter::g_now = {true, 214, 630, 48.4, "", ""};
   if (has("palette")) dolly::ui::Do(stage, "palette");
   if (has("say")) dolly::ui::Say("Dolly is ready. Press [@free-camera] to fly the camera");
   const auto click = [&](float x, float y, int frame) {

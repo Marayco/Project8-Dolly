@@ -31,6 +31,7 @@ bool g_new_lut = false;
 std::mutex g_depth_lock;
 Picture g_depth;
 VkExtent2D g_depth_wanted{};
+std::uint64_t g_biggest = 0, g_needed = 0;  // pixels: of this frame's largest depth picture, and of the last frame's
 std::uint64_t g_copies = 0;
 std::atomic<bool> g_copying{false};
 struct Watching {
@@ -62,6 +63,10 @@ void CopyDepth(VkCommandBuffer commands, VkImage from, VkExtent2D size) {
   g_seen += text;
   if (g_only >= 0 && g_nth++ != g_only) return;
 #endif
+  // The whole picture's depth, not the little ones the game makes for its own glow and fog afterwards.
+  const std::uint64_t pixels = std::uint64_t{size.width} * size.height;
+  g_biggest = std::max(g_biggest, pixels);
+  if (pixels < g_needed) return;
   g_depth_wanted = size;
   if (!g_depth.image || g_depth.size.width != size.width || g_depth.size.height != size.height) return;
   constexpr VkPipelineStageFlags kShade = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -112,10 +117,10 @@ VkDescriptorSetLayout g_layout = VK_NULL_HANDLE;
 VkDescriptorPool g_pool = VK_NULL_HANDLE;
 VkPipelineLayout g_shape = VK_NULL_HANDLE;
 VkRenderPass g_pass = VK_NULL_HANDLE;  // draws light
-VkPipeline g_lens = VK_NULL_HANDLE, g_fill = VK_NULL_HANDLE, g_glow = VK_NULL_HANDLE, g_grade = VK_NULL_HANDLE;
-enum Set { kLens, kFill, kGlowPicture, kGlowLens, kGlowAcross, kGlowDown, kGradePicture, kGradeLens, kSets };
+VkPipeline g_fog = VK_NULL_HANDLE, g_lens = VK_NULL_HANDLE, g_fill = VK_NULL_HANDLE, g_glow = VK_NULL_HANDLE, g_grade = VK_NULL_HANDLE;
+enum Set { kFog, kLensPicture, kLensFog, kFill, kGlowPicture, kGlowFog, kGlowLens, kGlowAcross, kGlowDown, kGradePicture, kGradeFog, kGradeLens, kSets };
 VkDescriptorSet g_sets[kSets] = {};
-Picture g_copy, g_gathered, g_light, g_glows[2], g_table;
+Picture g_copy, g_fogged, g_gathered, g_light, g_glows[2], g_table;
 VkBuffer g_upload = VK_NULL_HANDLE;
 VkDeviceMemory g_upload_memory = VK_NULL_HANDLE;
 bool g_table_waiting = false;  // its colours are still on their way
@@ -254,9 +259,9 @@ bool MakeFixed() {
   const VkPushConstantRange push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};
   const VkPipelineLayoutCreateInfo shape{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &g_layout, 1, &push};
   if (!Ok(vk.vkAllocateDescriptorSets(g_on.device, &sets, g_sets)) || !Ok(vk.vkCreatePipelineLayout(g_on.device, &shape, nullptr, &g_shape)) || !MakePass()) return false;
-  const VkShaderModule modules[5] = {Module(shaders::kScreen), Module(shaders::kLens), Module(shaders::kFill), Module(shaders::kGlow), Module(shaders::kGrade)};
+  const VkShaderModule modules[6] = {Module(shaders::kScreen), Module(shaders::kLens), Module(shaders::kFill), Module(shaders::kGlow), Module(shaders::kGrade), Module(shaders::kFog)};
   const bool ok = MakePipeline(modules[0], modules[1], g_pass, g_lens) && MakePipeline(modules[0], modules[2], g_pass, g_fill) && MakePipeline(modules[0], modules[3], g_pass, g_glow) &&
-                  MakePipeline(modules[0], modules[4], g_on.pass, g_grade);
+                  MakePipeline(modules[0], modules[4], g_on.pass, g_grade) && MakePipeline(modules[0], modules[5], g_pass, g_fog);
   for (VkShaderModule m : modules)
     if (m) vk.vkDestroyShaderModule(g_on.device, m, nullptr);
   return ok;
@@ -302,7 +307,7 @@ void Point(Set set, const Picture& a, VkSampler how, const Picture& b, VkSampler
 // Nothing of Dolly's is being drawn when this returns, so its pictures can be replaced.
 bool Ready(const Target& on, const std::shared_ptr<const Lut>& lut, bool new_lut) {
   g_on = on;
-  if (!g_grade && !MakeFixed()) return false;
+  if (!g_fog && !MakeFixed()) return false;
   bool changed = false;
   const auto rest = [&] {
     if (!changed) vk.vkQueueWaitIdle(on.queue);
@@ -311,7 +316,7 @@ bool Ready(const Target& on, const std::shared_ptr<const Lut>& lut, bool new_lut
   if (!g_copy.image) {
     rest();
     const VkExtent2D little{std::max(on.size.width / 4, 1u), std::max(on.size.height / 4, 1u)};
-    if (!Make(g_copy, on.format, on.size, VK_IMAGE_USAGE_TRANSFER_DST_BIT) || !Make(g_gathered, kLight, on.size, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+    if (!Make(g_copy, on.format, on.size, VK_IMAGE_USAGE_TRANSFER_DST_BIT) || !Make(g_fogged, kLight, on.size, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !Make(g_gathered, kLight, on.size, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
         !Make(g_light, kLight, on.size, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
       return false;
     for (Picture& p : g_glows)
@@ -337,13 +342,17 @@ bool Ready(const Target& on, const std::shared_ptr<const Lut>& lut, bool new_lut
     if (g_copies && !g_depth_since) g_depth_since = g_presents;
   }
   if (changed) {
-    Point(kLens, g_copy, g_exact, g_depth, g_exact);
+    Point(kFog, g_copy, g_exact, g_depth, g_exact);
+    Point(kLensPicture, g_copy, g_exact, g_depth, g_exact);
+    Point(kLensFog, g_fogged, g_exact, g_depth, g_exact);
     Point(kFill, g_gathered, g_smooth, g_copy, g_exact);
     Point(kGlowPicture, g_copy, g_smooth, g_copy, g_smooth);
+    Point(kGlowFog, g_fogged, g_smooth, g_copy, g_smooth);
     Point(kGlowLens, g_light, g_smooth, g_copy, g_smooth);
     Point(kGlowAcross, g_glows[0], g_smooth, g_copy, g_smooth);
     Point(kGlowDown, g_glows[1], g_smooth, g_copy, g_smooth);
     Point(kGradePicture, g_copy, g_exact, g_glows[0], g_smooth);
+    Point(kGradeFog, g_fogged, g_exact, g_glows[0], g_smooth);
     Point(kGradeLens, g_light, g_exact, g_glows[0], g_smooth);
   }
   return true;
@@ -372,7 +381,7 @@ void Fill(VkCommandBuffer commands, VkRenderPass pass, VkFramebuffer frame, VkEx
 void Set(const Settings& settings) {
   std::lock_guard lock(g_asking);
   g_asked = settings;
-  g_copying = settings.active && settings.focus;
+  g_copying = settings.active && (settings.focus || settings.fog);
 }
 void SetLut(std::shared_ptr<const Lut> lut) {
   std::lock_guard lock(g_asking);
@@ -403,16 +412,17 @@ bool Record(const Target& on, VkCommandBuffer commands, VkImage image, VkFramebu
     std::lock_guard lock(g_asking);
     s = g_asked;
     lut = g_asked_lut;
-    new_lut = std::exchange(g_new_lut, false);
+    new_lut = s.active && !g_broken && std::exchange(g_new_lut, false);  // not before it is of use
   }
   ++g_presents;
-#ifdef DOLLY_DEV
   {
     std::lock_guard lock(g_depth_lock);
+    if (g_biggest) g_needed = std::exchange(g_biggest, 0);
+#ifdef DOLLY_DEV
     g_seen_before = std::exchange(g_seen, {});
     g_nth = 0;
-  }
 #endif
+  }
   if (!s.active || g_broken) return false;
   if (!Ready(on, lut, new_lut)) return g_broken = true, false;
   const Look& look = s.look;
@@ -442,16 +452,22 @@ bool Record(const Target& on, VkCommandBuffer commands, VkImage image, VkFramebu
                                          Turn(g_copy.image, kDest, kRead, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT)};
   vk.vkCmdPipelineBarrier(commands, kMove, kShade | kOut, 0, 0, nullptr, 0, nullptr, 2, after);
 
-  const bool lens = s.focus && g_depth_since && g_presents > g_depth_since + 4;
+  const bool depth = g_depth_since && g_presents > g_depth_since + 4, lens = s.focus && depth, fog = s.fog && depth;
+  const float unproject[2] = {1 / s.far_plane - 1 / s.near_plane, 1 / s.near_plane}, half = std::tan(std::clamp(s.fov, 5.f, 150.f) * kPi / 360);
+  if (fog) {
+    const World& w = look.world;
+    const float c[9] = {w.fog_colour[0], w.fog_colour[1], w.fog_colour[2], w.fog_strength, unproject[0], unproject[1], half, half * high / wide, w.fog_distance};
+    Fill(commands, g_pass, g_fogged.frame, on.size, g_fog, kFog, c);
+  }
   if (lens) {
     struct {
       float texel[2], unproject[2], focus, circle, limit, grow, space;
     } c;
     c.texel[0] = 1 / wide, c.texel[1] = 1 / high;
-    c.unproject[0] = 1 / s.far_plane - 1 / s.near_plane, c.unproject[1] = 1 / s.near_plane;
+    c.unproject[0] = unproject[0], c.unproject[1] = unproject[1];
     c.focus = std::max(s.distance, 0.1f);
     // A full-frame camera: 36 mm wide, with the lens that gives this field of view.
-    const float length = 18 / std::tan(std::clamp(s.fov, 5.f, 150.f) * kPi / 360), sharp = std::max(c.focus * 1000, length * 1.5f);
+    const float length = 18 / half, sharp = std::max(c.focus * 1000, length * 1.5f);
     c.circle = length * length / (look.aperture * (sharp - length)) / 36 * wide / 2;
     const float most = 0.045f * high;  // of the picture's height
     c.limit = std::min(most, std::max(c.circle, 1.f));
@@ -459,7 +475,7 @@ bool Record(const Target& on, VkCommandBuffer commands, VkImage image, VkFramebu
     c.limit = std::min(most, c.limit * 3);
     c.grow = std::max(0.5f, c.limit * c.limit / 360);
     c.space = 2.5f * std::sqrt(c.grow);
-    Fill(commands, g_pass, g_gathered.frame, on.size, g_lens, kLens, c);
+    Fill(commands, g_pass, g_gathered.frame, on.size, g_lens, fog ? kLensFog : kLensPicture, c);
     const float fill[3] = {c.texel[0], c.texel[1], c.space};
     Fill(commands, g_pass, g_light.frame, on.size, g_fill, kFill, fill);
   }
@@ -467,7 +483,7 @@ bool Record(const Target& on, VkCommandBuffer commands, VkImage image, VkFramebu
     struct {
       float texel[2], along[2], stored;
     } c{{1 / wide, 1 / high}, {0, 0}, lens ? 0.f : 1.f};
-    Fill(commands, g_pass, g_glows[0].frame, g_glows[0].size, g_glow, lens ? kGlowLens : kGlowPicture, c);
+    Fill(commands, g_pass, g_glows[0].frame, g_glows[0].size, g_glow, lens ? kGlowLens : fog ? kGlowFog : kGlowPicture, c);
     c = {{1.f / g_glows[0].size.width, 1.f / g_glows[0].size.height}, {1, 0}, 0};
     Fill(commands, g_pass, g_glows[1].frame, g_glows[1].size, g_glow, kGlowAcross, c);
     c.along[0] = 0, c.along[1] = 1;
@@ -492,35 +508,37 @@ bool Record(const Target& on, VkCommandBuffer commands, VkImage image, VkFramebu
   }
   c.lift[3] = look.contrast * (look.contrast > 0 ? 1.2f : 0.9f);
   c.gamma[3] = look.saturation * (look.saturation > 0 ? 1.5f : 1.f);
-  c.gain[3] = g_table_size ? look.lut_amount : 0;
+  c.gain[3] = g_table_size && !look.lut.empty() ? look.lut_amount : 0;
   c.lut_size = static_cast<float>(std::max(g_table_size, 1));
   c.vignette = look.vignette, c.grain = look.grain, c.bloom = look.bloom * 0.7f;
   c.seed = s.seed;
   c.bars = look.bars;
-  c.shoulder = look.exposure > 0 || look.bloom > 0 || look.gain[0] + look.gain[1] + look.gain[2] + look.gain[3] > 0 || look.temperature != 0;
+  // What white becomes. Above 1 the bright parts are bent, so that this is the new white.
+  c.shoulder = std::pow((1 + c.bloom) * std::max({c.balance[0], c.balance[1], c.balance[2]}), 1 / 2.2f) * (1 + std::max({c.gain[0], c.gain[1], c.gain[2]}));
   c.aspect = wide / high;
-  Fill(commands, on.pass, frame, on.size, g_grade, lens ? kGradeLens : kGradePicture, c);
+  Fill(commands, on.pass, frame, on.size, g_grade, lens ? kGradeLens : fog ? kGradeFog : kGradePicture, c);
   return true;
 }
 
 void DropSized() {
   if (!g_on.device) return;
-  for (Picture* p : {&g_copy, &g_gathered, &g_light, &g_glows[0], &g_glows[1]}) Free(*p);
+  for (Picture* p : {&g_copy, &g_fogged, &g_gathered, &g_light, &g_glows[0], &g_glows[1]}) Free(*p);
 }
 
-void Drop() {
+void Drop(bool idle) {
   if (!g_on.device) return;
   DropSized();
-  for (Old& o : g_old) Free(o.picture);
-  g_old.clear();
-  {
+  // The game may still have work with these on its way. Then a few megabytes stay behind.
+  if (idle) {
+    for (Old& o : g_old) Free(o.picture);
     std::lock_guard lock(g_depth_lock);
     Free(g_depth);
   }
+  g_old.clear();
   Free(g_table);
   if (g_upload) vk.vkDestroyBuffer(g_on.device, g_upload, nullptr);
   if (g_upload_memory) vk.vkFreeMemory(g_on.device, g_upload_memory, nullptr);
-  for (VkPipeline p : {g_lens, g_fill, g_glow, g_grade})
+  for (VkPipeline p : {g_fog, g_lens, g_fill, g_glow, g_grade})
     if (p) vk.vkDestroyPipeline(g_on.device, p, nullptr);
   if (g_pass) vk.vkDestroyRenderPass(g_on.device, g_pass, nullptr);
   if (g_shape) vk.vkDestroyPipelineLayout(g_on.device, g_shape, nullptr);

@@ -1,5 +1,7 @@
 #include "plugin/window.h"
 
+#include "plugin/exporter.h"
+
 #include <windows.h>
 #include <windowsx.h>
 
@@ -110,6 +112,7 @@ bool Handle(HWND window, UINT message, WPARAM w, LPARAM l) {
       const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
       if (w > 255) return false;
       const bool system = message == WM_SYSKEYDOWN && (w == VK_F4 || w == VK_RETURN || w == VK_TAB || w == VK_ESCAPE);  // with Alt
+      if (w == VK_CONTROL || w == VK_SHIFT || w == VK_MENU) g_input.held[w] = down;  // also with Dolly closed, for what is pressed with them
       const int with = (g_input.held[VK_CONTROL] ? 1 : 0) + (g_input.held[VK_SHIFT] ? 2 : 0) + (g_input.held[VK_MENU] ? 4 : 0);
       const bool hotkey = (g_hotkeys[w] >> with & 1) && !system;
       if (hotkey || (ours && !system) || !down) {
@@ -215,6 +218,7 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM w, LPARAM l) {
     ~Inside() { --g_inside; }
   } inside;
   if (message == g_wake && w == 1) return SwitchFullScreen(), 0;
+  if (message == WM_CLOSE || message == WM_DESTROY) exporter::Closing();
   if (Handle(window, message, w, l)) return message == WM_SETCURSOR ? TRUE : 0;
   return CallWindowProcW(g_original, window, message, w, l);
 }

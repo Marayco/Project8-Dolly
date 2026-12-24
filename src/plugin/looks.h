@@ -10,5 +10,5 @@ bool Command(const std::string& line, std::string& reply);  // false when it is 
 const Look& Get();
 void Frame(PPCContext& ctx, double clock);  // once a drawn frame, after the camera is known
 float FocusNow();  // how far away the picture is sharp, in metres
-void Leave();
+void Leave(PPCContext& ctx);
 }  // namespace dolly::looks

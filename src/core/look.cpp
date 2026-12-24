@@ -19,7 +19,12 @@ const Entry kEntries[] = {
     {{"lift.red", -1, 1, 0}, AT(lift[0])}, {{"lift.green", -1, 1, 0}, AT(lift[1])}, {{"lift.blue", -1, 1, 0}, AT(lift[2])}, {{"lift.all", -1, 1, 0}, AT(lift[3])},
     {{"gamma.red", -1, 1, 0}, AT(gamma[0])}, {{"gamma.green", -1, 1, 0}, AT(gamma[1])}, {{"gamma.blue", -1, 1, 0}, AT(gamma[2])}, {{"gamma.all", -1, 1, 0}, AT(gamma[3])},
     {{"gain.red", -1, 1, 0}, AT(gain[0])}, {{"gain.green", -1, 1, 0}, AT(gain[1])}, {{"gain.blue", -1, 1, 0}, AT(gain[2])}, {{"gain.all", -1, 1, 0}, AT(gain[3])},
-    {{"lut.amount", 0, 1, 1}, AT(lut_amount)}, {{"vignette", 0, 1, 0}, AT(vignette)}, {{"grain", 0, 1, 0}, AT(grain)}, {{"bloom", 0, 1, 0}, AT(bloom)}, {{"bars", 0, 4, 0}, AT(bars)}};
+    {{"lut.amount", 0, 1, 1}, AT(lut_amount)}, {{"vignette", 0, 1, 0}, AT(vignette)}, {{"grain", 0, 1, 0}, AT(grain)}, {{"bloom", 0, 1, 0}, AT(bloom)}, {{"bars", 0, 4, 0}, AT(bars)},
+    {{"sun.turn", -180, 180, 0}, AT(world.sun_turn)}, {{"sun.height", -90, 90, 0}, AT(world.sun_height)}, {{"sun.light", -4, 4, 0}, AT(world.sun_light)}, {{"sun.warmth", -1, 1, 0}, AT(world.sun_warmth)},
+    {{"sky.light", -4, 4, 0}, AT(world.sky_light)}, {{"sky.warmth", -1, 1, 0}, AT(world.sky_warmth)},
+    {{"fog", 0, 1, 0}, AT(world.fog)}, {{"fog.distance", 2, 1000, 120}, AT(world.fog_distance)}, {{"fog.strength", 0, 1, 0.6f}, AT(world.fog_strength)},
+    {{"fog.red", 0, 1, 0.72f}, AT(world.fog_colour[0])}, {{"fog.green", 0, 1, 0.78f}, AT(world.fog_colour[1])}, {{"fog.blue", 0, 1, 0.84f}, AT(world.fog_colour[2])},
+    {{"no.people", 0, 1, 0}, AT(world.no_people)}, {{"no.cars", 0, 1, 0}, AT(world.no_cars)}, {{"no.skater", 0, 1, 0}, AT(world.no_skater)}};
 #undef AT
 float& At(Look& look, const Entry& e) { return *reinterpret_cast<float*>(reinterpret_cast<char*>(&look) + e.at); }
 }  // namespace
@@ -44,6 +49,7 @@ float* Find(Look& look, std::string_view name, LookField* field) {
 
 bool Look::Grades() const {
   Look plain;
+  plain.world = world;
   plain.on = on, plain.focus = focus, plain.on_skater = on_skater, plain.distance = distance, plain.aperture = aperture;
   if (lut.empty() || lut_amount == 0) plain.lut = lut, plain.lut_amount = lut_amount;
   return !(plain == *this);

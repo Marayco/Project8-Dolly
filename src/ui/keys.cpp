@@ -176,8 +176,8 @@ void Palette(const Stage& s) {
     const char *id, *title;
   };
   static const Found more[] = {{"loop", "Loop the take"}, {"hud", "Show or hide the game's HUD"}, {"tab-camera", "Camera settings"}, {"tab-path", "Camera path settings"},
-                               {"look", "Turn the look on or off"}, {"tab-look", "Look: focus, colour and film"},
-                               {"tab-game", "Game settings"}, {"clear-path", "Remove every key from the path"}};
+                               {"look", "Turn the look on or off"}, {"tab-look", "Look: focus, colour and film"}, {"export", "Export a movie or pictures"},
+                               {"tab-world", "Sun, fog and who is there"}, {"clear-path", "Remove every key from the path"}};
   std::vector<Found> found;
   const std::string query = Lower(g_query);
   const auto matches = [&](const char* title) {

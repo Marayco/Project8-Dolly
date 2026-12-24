@@ -9,11 +9,13 @@
 #include "plugin/camera.h"
 #include "plugin/director.h"
 #include "plugin/effects.h"
+#include "plugin/world.h"
 
 namespace dolly::looks {
 namespace {
 Look g_look;
 float g_focus = 5;
+bool g_left = false;  // the game goes on for a few frames after Dolly let go of it
 
 bool UseLut(const std::string& name, std::string& problem) {
   if (name.empty() || name == "none") return g_look.lut.clear(), effects::SetLut(nullptr), true;
@@ -57,8 +59,14 @@ bool Command(const std::string& line, std::string& reply) {
   } else if (sub == "lut") {
     UseLut(rest(), problem);
   } else if (sub == "reset") {
-    g_look = {};
-    effects::SetLut(nullptr);
+    // Each of the two tabs puts back its own.
+    if (in >> name && name == "world") g_look.world = {};
+    else {
+      const World world = g_look.world;
+      g_look = {};
+      g_look.world = world;
+      effects::SetLut(nullptr);
+    }
   } else if (sub == "save") {
     if (director::FileFor("looks", rest(), file, problem) && !director::WriteFile(file, g_look.Save())) problem = "The look could not be saved.";
   } else if (sub == "load") {
@@ -70,7 +78,10 @@ bool Command(const std::string& line, std::string& reply) {
       const std::string lut = next.lut;
       g_look = next;
       // A look without its table is still most of the look.
-      if (!UseLut(lut, problem)) g_look.lut.clear(), effects::SetLut(nullptr);
+      if (!UseLut(lut, problem)) {
+        g_look.lut.clear(), effects::SetLut(nullptr);
+        return reply = "note: Opened, but without its colour table " + lut + ", which could not be read.", true;
+      }
     }
   } else if (sub != "show") {
     problem = "look on, focus, skater, set, lut, reset, save, load or show";
@@ -80,10 +91,14 @@ bool Command(const std::string& line, std::string& reply) {
 }
 
 void Frame(PPCContext& ctx, double clock) {
+  if (g_left) return;
   effects::Settings s;
-  s.look = g_look;
-  s.active = g_look.on && (g_look.focus || g_look.Grades());
+  // Switched off, the look leaves the world as it was set.
+  if (g_look.on) s.look = g_look;
+  else s.look.world = g_look.world;
   s.focus = g_look.on && g_look.focus;
+  s.fog = g_look.world.fog != 0;
+  s.active = s.focus || s.fog || s.look.Grades();
   if (s.active) {
     const camera::Shot shot = camera::Current();
     s.fov = shot.fov;
@@ -92,14 +107,23 @@ void Frame(PPCContext& ctx, double clock) {
     if (s.focus) {
       Vec3 at;
       float skater = g_focus;
-      if (director::SkaterAt(ctx, at)) skater = std::max(Dot(at + Vec3{0, 0.9f, 0} - shot.position, ToBasis(shot.angles).back * -1.f), 0.3f);
+      if (director::SkaterAt(ctx, at)) {
+        const Vec3 to = at + Vec3{0, 0.9f, 0} - shot.position;
+        skater = Dot(to, ToBasis(shot.angles).back * -1.f);
+        if (skater < 0.3f) skater = std::max(std::sqrt(Dot(to, to)), 0.3f);  // behind the camera
+      }
       const float usual = g_look.on_skater ? skater : g_look.distance;
       if (!director::PathFocus(usual, g_focus)) g_focus = usual;
       s.distance = g_focus;
     }
   }
   effects::Set(s);
+  world::Frame(ctx, g_look.world);
 }
 
-void Leave() { effects::Set({}); }
+void Leave(PPCContext& ctx) {
+  g_left = true;
+  effects::Set({});
+  world::Frame(ctx, {});
+}
 }  // namespace dolly::looks

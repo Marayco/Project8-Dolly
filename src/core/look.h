@@ -6,6 +6,16 @@
 #include <vector>
 
 namespace dolly {
+// What Dolly changes about the world itself. With everything at its usual value the game's own world is left alone.
+struct World {
+  float sun_turn = 0, sun_height = 0;    // degrees added to where the sun stands
+  float sun_light = 0, sun_warmth = 0;   // stops; colder or warmer
+  float sky_light = 0, sky_warmth = 0;   // the same, for the light that comes from everywhere
+  float fog = 0;                         // 0 or 1, on top of the game's own
+  float fog_distance = 120, fog_strength = 0.6f, fog_colour[3] = {0.72f, 0.78f, 0.84f};
+  float no_people = 0, no_cars = 0, no_skater = 0;
+  bool operator==(const World&) const = default;
+};
 struct Look {
   bool on = true;             // off shows the game's own picture, to compare
   bool focus = false;         // depth of field
@@ -19,6 +29,7 @@ struct Look {
   float lift[4] = {}, gamma[4] = {}, gain[4] = {};  // red, green, blue, all
   float lut_amount = 1, vignette = 0, grain = 0, bloom = 0;
   float bars = 0;             // the film's shape, 2.39 for scope; 0 fills the screen
+  World world;
 
   bool Grades() const;        // changes any colour at all
   std::string Save() const;

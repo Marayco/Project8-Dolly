@@ -103,6 +103,16 @@ std::filesystem::path Folder() {
   return out;
 }
 
+// On a thread of its own, because Windows may take its time.
+void OpenFolder(const std::filesystem::path& folder) {
+  const HANDLE thread = CreateThread(nullptr, 0, [](void* p) -> DWORD {
+    const std::unique_ptr<std::wstring> at(static_cast<std::wstring*>(p));
+    ShellExecuteW(nullptr, L"open", at->c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return 0;
+  }, new std::wstring(folder.wstring()), 0, nullptr);
+  if (thread) CloseHandle(thread);
+}
+
 // Files live in the user's own data folder, under plain names.
 bool FileFor(const char* folder, const std::string& name, std::filesystem::path& out, std::string& problem) {
   const auto good = [](unsigned char c) { return std::isalnum(c) || c == ' ' || c == '-' || c == '_'; };

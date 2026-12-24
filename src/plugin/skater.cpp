@@ -12,6 +12,7 @@ constexpr std::uint32_t kLockName = 0x5CB5CB7E, kBoardClass = 0xCDEB9229;
 constexpr std::uint32_t kSkeletonName = 0x222756D5, kModelName = 0x286A8D26;
 constexpr std::uint32_t kSubmitModel = 0x82307500;           // (model, matrix, hidden, skeleton)
 constexpr std::uint32_t kModel = 0x210, kDisplay = 0x260;    // on the model component: the model, and the matrix it was last submitted with
+constexpr std::uint32_t kFlags = 0x134, kHidden = 4;         // on the object
 constexpr std::uint32_t kPosition = 0x70, kRotation = 0x90;  // on the object
 constexpr std::uint32_t kPose = 0x04, kBoneCount = 0x220, kBoneNames = 0x224;  // on the skeleton
 
@@ -74,8 +75,9 @@ struct Body {
   }
   // The title does this once per update for every model. Doing it again before the draw replaces what it queued.
   void Submit(PPCContext& ctx) const {
-    std::uint32_t drawn = 0;
-    if (guest::ReadU32(model + kModel, drawn) && drawn) guest::Call(ctx, kSubmitModel, {drawn, model + kDisplay, 0, skeleton});
+    std::uint32_t drawn = 0, flags = 0;
+    guest::ReadU32(object + kFlags, flags);
+    if (guest::ReadU32(model + kModel, drawn) && drawn) guest::Call(ctx, kSubmitModel, {drawn, model + kDisplay, flags & kHidden ? 1u : 0u, skeleton});
   }
   void Show(PPCContext& ctx, const Matrix* parts) {
     const std::uint32_t at = PoseAddress();
@@ -140,6 +142,7 @@ bool Find(PPCContext& ctx, std::string& problem) {
 }
 
 bool Alive() { return g_bodies[0].Alive() && g_bodies[1].Alive(); }
+std::vector<std::uint32_t> Objects() { return Alive() ? std::vector{g_bodies[0].object, g_bodies[1].object} : std::vector<std::uint32_t>{}; }
 std::uint32_t Skeleton() { return g_print; }
 
 bool Read(Pose& out) {

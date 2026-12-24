@@ -22,6 +22,7 @@ struct Status {
 };
 Status Get();
 std::filesystem::path Folder();  // the user's own Dolly folder
+void OpenFolder(const std::filesystem::path& folder);  // in Windows
 std::vector<std::string> Names(const char* folder);  // saved "takes", "paths" or "looks", or the "luts" someone put there
 // The file for a name typed by hand. Makes the folder.
 bool FileFor(const char* folder, const std::string& name, std::filesystem::path& out, std::string& problem);

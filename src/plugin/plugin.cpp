@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdarg>
@@ -19,6 +20,7 @@
 #include "plugin/camera.h"
 #include "plugin/director.h"
 #include "plugin/effects.h"
+#include "plugin/exporter.h"
 #include "plugin/guest.h"
 #include "plugin/input.h"
 #include "plugin/looks.h"
@@ -38,10 +40,12 @@ namespace ui = dolly::ui;
 namespace window = dolly::window;
 namespace director = dolly::director;
 namespace looks = dolly::looks;
+namespace exporter = dolly::exporter;
 
 constexpr std::uint32_t kDrawFrame = 0x822FA7F8;  // particles, world, then the 2D layer
 constexpr std::uint32_t kDrawHud = 0x822FFAB8;
 constexpr std::uint32_t kSetSpeed = 0x8222A818;
+constexpr std::uint32_t kRunTasks = 0x821F0860, kFirstTasks = 0x8222A9E0;  // the title's own lists of work, and where the first of a frame returns to
 constexpr std::uint32_t kFrameSeconds = 0x826E6B98;  // how far the title's clock moves this frame
 
 std::FILE* g_log = nullptr;
@@ -105,7 +109,7 @@ void RunJobs(PPCContext& ctx) {
 HANDLE g_leave = nullptr;
 
 // ---- state used only on the title's thread
-kinhook::hooks::InlineHook g_draw_hook, g_hud_hook;
+kinhook::hooks::InlineHook g_draw_hook, g_hud_hook, g_clock_hook;
 bool g_hide_hud = false, g_frozen = false;
 float g_speed = 1, g_fly_speed = 6;
 bool g_menu = false;
@@ -114,8 +118,8 @@ bool g_clean = false;    // nothing is drawn on the picture
 bool g_turning = false;  // the right mouse button is held in the picture
 camera::Shot g_own;      // where the free camera was left when the picture went to the path
 bool g_has_own = false;
-struct Before {          // what the cinematic interrupted
-  bool on = false, menu = false, flying = false, clean = false, free = false, playing = false;
+struct Before {          // what the cinematic or the export interrupted
+  bool on = false, menu = false, flying = false, clean = false, free = false, playing = false, use_path = true;
   camera::Shot shot;
 } g_before;
 LARGE_INTEGER g_last_time{}, g_frequency{};
@@ -146,8 +150,16 @@ void SetMenu(PPCContext& ctx, bool on) {
   g_clean = g_turning = g_has_own = false;
   SetFree(ctx, on);
 }
+// Opened over the cinematic, the menu stays with the moment on screen.
+void StayHere(PPCContext& ctx) {
+  std::string reply;
+  g_before.on = false;
+  director::Command(ctx, "pause 1", reply);
+  director::Command(ctx, Format("seek %.6f", director::Get().clock), reply);
+}
 void SetHidden(PPCContext& ctx, bool on) {
   if (on == g_clean || (!on && !camera::Free() && !director::Get().playing)) return;
+  if (!on && g_before.on) StayHere(ctx);
   if (on) Hide();
   else g_menu = true, g_flying = camera::Free();
   g_clean = on;
@@ -160,11 +172,12 @@ void SetView(PPCContext& ctx, bool own) {
   else if (SetFree(ctx, true); g_has_own) camera::Place(g_own);
 }
 
-std::string StartCinematic(PPCContext& ctx) {
-  const Before before{true, g_menu, g_flying, g_clean, camera::Free(), director::Get().playing, camera::Current()};
+bool Showing() { return director::Get().cinematic || exporter::Now().running; }
+std::string StartShow(PPCContext& ctx, bool film) {
+  const Before before{true, g_menu, g_flying, g_clean, camera::Free(), director::Get().playing, director::Get().use_path, camera::Current()};
   std::string reply;
-  director::Command(ctx, "cinematic", reply);
-  if (!director::Get().cinematic) return reply;
+  film ? exporter::Command(ctx, "export start", reply) : director::Command(ctx, "cinematic", reply);
+  if (!Showing()) return reply;
   g_before = before;
   if (g_menu) Hide();
   camera::SetFree(false);
@@ -172,13 +185,17 @@ std::string StartCinematic(PPCContext& ctx) {
   return reply;
 }
 // Everything as it was, with the take waiting where the cinematic got to. From plain skating there is nothing to wait for.
-void EndCinematic(PPCContext& ctx) {
+void EndShow(PPCContext& ctx) {
   g_before.on = false;
   if (!g_before.menu && !g_before.free && !g_before.playing) Execute(ctx, "play 0");
   g_menu = g_before.menu;
   g_flying = g_before.flying;
   g_clean = g_before.clean;
+  if (!g_before.use_path) Execute(ctx, "usepath 0");
+  // They may have looked around or frozen the game meanwhile, and with Dolly closed nothing would show it.
   if (g_before.free) SetFree(ctx, true), camera::Place(g_before.shot);
+  else if (g_menu || director::Get().playing) camera::SetFree(false);
+  else SetFree(ctx, false);
 }
 
 ui::Stage StageNow(PPCContext& ctx) {
@@ -214,7 +231,8 @@ void Controls(PPCContext& ctx, const window::Input& in, const overlay::Focus& fo
   for (const window::Event& e : in.events) {
     const bool working = g_menu || g_clean || camera::Free() || director::Get().playing;
     if (e.type == window::Event::kButton && e.code == 1) {
-      g_turning = e.down && g_menu && !g_flying && !focus.mouse;
+      g_turning = e.down && g_menu && !(g_flying && camera::Free()) && !focus.mouse;
+      if (g_turning) g_flying = false;
       if (g_turning && !camera::Free()) SetFree(ctx, true);
     }
     // A click means they want the pointer.
@@ -224,6 +242,12 @@ void Controls(PPCContext& ctx, const window::Input& in, const overlay::Focus& fo
     const bool button = e.type == window::Event::kButton && e.code >= 2;
     if ((e.type != window::Event::kKey && !button) || !e.down) continue;
     const dolly::Chord pressed{static_cast<int>(button ? e.code + VK_MBUTTON - 2 : e.code), e.ctrl, e.shift, e.alt};
+    // Whatever is pressed while filming, only stopping makes sense.
+    if (exporter::Now().running) {
+      const dolly::KeyBinding* b = ui::Map().Press(pressed, false);
+      if (!e.repeat && (pressed.key == VK_ESCAPE || (b && (b->always || std::string_view(b->id) == "play")))) Execute(ctx, "export stop");
+      continue;
+    }
     if (ui::Listening()) {
       if (!e.repeat) ui::Hear(pressed);
       continue;
@@ -239,9 +263,9 @@ void Controls(PPCContext& ctx, const window::Input& in, const overlay::Focus& fo
     }
     if (const dolly::KeyBinding* b = ui::Map().Press(pressed, flying()); b && (working || b->always)) ui::Do(StageNow(ctx), b->id, e.repeat);
   }
-  if (g_before.on && !director::Get().cinematic) EndCinematic(ctx);
+  if (g_before.on && !Showing()) EndShow(ctx);
   if (!g_menu) g_turning = false;
-  if (g_clean && !camera::Free() && !director::Get().playing) g_clean = false;  // back to plain skating
+  if (g_clean && !camera::Free() && !director::Get().playing) g_clean = false, SetFree(ctx, false);  // back to plain skating
   if (flying() && !focus.typing) {
     const dolly::Keymap& keys = ui::Map();
     const auto axis = [&](const char* plus, const char* minus) { return (keys.Held(plus, in.held) ? 1.f : 0.f) - (keys.Held(minus, in.held) ? 1.f : 0.f); };
@@ -264,7 +288,7 @@ void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
   ++g_frames;
   RunJobs(ctx);
   const window::Input in = window::Take();
-  const bool signs = ui::HasSigns();
+  const bool signs = ui::HasSigns() || exporter::Now().running;
   const overlay::Focus focus = overlay::Frame(in, seconds, g_menu || signs, [&](float scale) { ui::Draw(StageNow(ctx), scale); });
   Controls(ctx, in, focus, seconds);
   input::KeepFromGame(director::WantsPad());
@@ -272,6 +296,7 @@ void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
   float game_seconds = 0;
   guest::ReadFloat(kFrameSeconds, game_seconds);
   const bool world = camera::Observe(title);
+  exporter::Frame(ctx);
   if (world) director::BeforeDraw(ctx, title, game_seconds, seconds);
   static double clock = 0;
   looks::Frame(ctx, director::Get().playing ? director::Get().clock : clock += seconds);
@@ -285,8 +310,15 @@ void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
   if (world) director::AfterDraw(ctx);
 }
 
+// The title has just set its clock, and nothing has moved yet.
+void RunTasks(PPCContext& ctx, std::uint8_t* base) {
+  if (float seconds = 0; static_cast<std::uint32_t>(ctx.lr) == kFirstTasks && exporter::Step(g_frozen ? 0 : g_speed, seconds)) guest::WriteFloat(kFrameSeconds, seconds);
+  g_clock_hook.Original<guest::Func>()(ctx, base);
+}
+
+// The numbers do not belong on film.
 void DrawHud(PPCContext& ctx, std::uint8_t* base) {
-  if (!g_hide_hud) g_hud_hook.Original<guest::Func>()(ctx, base);
+  if (!g_hide_hud && !g_before.on) g_hud_hook.Original<guest::Func>()(ctx, base);
 }
 
 std::string Describe(PPCContext&) {
@@ -312,6 +344,8 @@ void Traced(PPCContext& ctx, std::uint8_t* base) {
         static_cast<std::uint32_t>(ctx.Gpr(5)), static_cast<std::uint32_t>(ctx.Gpr(6)), static_cast<std::uint32_t>(ctx.Gpr(7)), static_cast<std::uint32_t>(ctx.Gpr(8)), ctx.f[1]);
   t.hook.Original<guest::Func>()(ctx, base);
 }
+kinhook::hooks::InlineHook g_skip;
+void Skipped(PPCContext&, std::uint8_t*) {}
 constexpr guest::Func kTraced[6] = {Traced<0>, Traced<1>, Traced<2>, Traced<3>, Traced<4>, Traced<5>};
 bool Hook(kinhook::hooks::InlineHook& hook, const char* name, std::uint32_t function, guest::Func detour);
 std::string StartTrace(std::uint32_t function, int calls, std::uint32_t match) {
@@ -342,8 +376,7 @@ std::string Execute(PPCContext& ctx, const std::string& line) {
     if (word == "free") SetFree(ctx, on != 0);
     if (word == "hud") g_hide_hud = !on;
     if (word == "menu") {
-      // Opened over the cinematic, the menu stays with the moment on screen.
-      if (g_before.on) g_before.on = false, director::Command(ctx, "pause 1", word), director::Command(ctx, Format("seek %.6f", director::Get().clock), word);
+      if (g_before.on) StayHere(ctx);
       SetMenu(ctx, on != 0);
     }
     if (word == "freeze") {
@@ -362,23 +395,18 @@ std::string Execute(PPCContext& ctx, const std::string& line) {
   }
   if (word == "hide") return SetHidden(ctx, !g_clean), Describe(ctx);
   if (word == "folder") {
-    // Windows opens it on a thread that may wait.
-    std::filesystem::path folder = director::Folder();
+    const std::filesystem::path folder = director::Folder();
     if (folder.empty()) return "error: Dolly's folder was not found";
     std::error_code ignored;
     for (const char* sub : {"takes", "paths", "looks", "luts"}) std::filesystem::create_directories(folder / sub, ignored);
-    const HANDLE thread = CreateThread(nullptr, 0, [](void* p) -> DWORD {
-      const std::unique_ptr<std::wstring> at(static_cast<std::wstring*>(p));
-      ShellExecuteW(nullptr, L"open", at->c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-      return 0;
-    }, new std::wstring(folder.wstring()), 0, nullptr);
-    if (thread) CloseHandle(thread);
+    director::OpenFolder(folder);
     return Describe(ctx);
   }
   if (word == "level") return camera::Level(), Describe(ctx);
   if (word == "fullscreen") return window::ToggleFullScreen(), Describe(ctx);
   if (word == "cinematic") {
-    if (!g_before.on) return StartCinematic(ctx);
+    if (exporter::Now().running) return "error: Stop the export first.";
+    if (!g_before.on) return StartShow(ctx, false);
     // Stopped by hand: the take waits here.
     if (std::string reply; g_before.playing || g_before.menu) director::Command(ctx, "pause 1", reply), director::Command(ctx, Format("seek %.6f", director::Get().clock), reply);
     else director::Command(ctx, "play 0", reply);
@@ -408,8 +436,9 @@ std::string Execute(PPCContext& ctx, const std::string& line) {
     camera::Place(s);
     return Describe(ctx);
   }
+  if (line == "export start") return g_before.on ? "error: Stop the cinematic first." : StartShow(ctx, true);
   std::string reply;
-  return looks::Command(line, reply) || director::Command(ctx, line, reply) ? reply : std::string("error: unknown command");
+  return exporter::Command(ctx, line, reply) || looks::Command(line, reply) || director::Command(ctx, line, reply) ? reply : std::string("error: unknown command");
 }
 
 std::string Command(const std::string& line) {
@@ -418,9 +447,10 @@ std::string Command(const std::string& line) {
   in >> word;
   if (word == "unload") {
     const std::string left = OnTitleThread([](PPCContext& ctx) {
+      exporter::Leave();
       SetFree(ctx, false);
       director::Leave();
-      looks::Leave();
+      looks::Leave(ctx);
       input::KeepFromGame(false);
       g_speed = 1;
       g_frozen = g_hide_hud = g_clean = false;
@@ -428,7 +458,8 @@ std::string Command(const std::string& line) {
       ApplySpeed(ctx);
       return std::string("Dolly is leaving the game.");
     });
-    SetEvent(g_leave);
+    // Its code stays for as long as the title may still be in it.
+    if (left.rfind("error: ", 0) != 0) SetEvent(g_leave);
     return left;
   }
 #ifdef DOLLY_DEV
@@ -470,11 +501,71 @@ std::string Command(const std::string& line) {
       return out;
     });
   }
+  // "skip <function>": it does nothing until the next skip.
+  if (word == "skip") {
+    std::uint32_t f = 0;
+    in >> std::hex >> f;
+    return OnTitleThread([=](PPCContext&) {
+      (void)g_skip.Remove();
+      return std::string(!f || Hook(g_skip, "skip", f, Skipped) ? "ok" : "error: no hook");
+    });
+  }
+  // "poke <address> <hex words...>"
+  if (word == "poke") {
+    std::uint32_t at = 0, v = 0;
+    in >> std::hex >> at;
+    std::vector<std::uint32_t> words;
+    while (in >> v) words.push_back(v);
+    return OnTitleThread([=](PPCContext&) {
+      for (std::size_t i = 0; i < words.size(); ++i) guest::WriteU32(at + static_cast<std::uint32_t>(i) * 4, words[i]);
+      return std::string("ok");
+    });
+  }
   if (word == "trace") {
     std::uint32_t f = 0, match = 0;
     int calls = 10;
     in >> std::hex >> f >> std::dec >> calls >> std::hex >> match;
     return StartTrace(f, calls, match);
+  }
+  // "lights!": every light. "objects! <type>": what the world is made of, by type, or the objects of one type.
+  if (word == "lights!") return OnTitleThread([](PPCContext&) {
+    std::uint32_t list = 0, count = 0;
+    guest::ReadU32(0x82778F20, list), guest::ReadU32(0x82778F24, count);
+    std::string out = Format("%u lights\n", count);
+    for (std::uint32_t i = 0; i < count && i < 400; ++i) {
+      std::uint32_t light = 0, key = 0, data = 0, flags = 0, kind = 0;
+      float v[24] = {};
+      guest::ReadU32(list + i * 8, light), guest::ReadU32(list + i * 8 + 4, key), guest::ReadU32(light + 0x30, data), guest::ReadU32(light + 8, flags), guest::ReadU32(light + 0x34, kind);
+      guest::ReadFloats(data, v, 24);
+      out += Format("%08X at %08X flags %X 34:%X col %.2f %.2f %.2f %.2f pos %.1f %.1f %.1f %.1f dir %.2f %.2f %.2f %.2f |", key, light, flags, kind, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]);
+      for (int k = 12; k < 24; ++k) out += Format(" %.3g", v[k]);
+      out += "\n";
+    }
+    return out;
+  });
+  if (word == "objects!") {
+    std::uint32_t only = 0;
+    in >> std::hex >> only;
+    return OnTitleThread([=](PPCContext& ctx) {
+      std::uint32_t manager = 0;
+      guest::ReadU32(0x82750260, manager);
+      struct Kind { std::uint32_t type; int count; std::string first; };
+      std::vector<Kind> kinds;
+      for (std::uint32_t c = guest::Call(ctx, 0x82223668, {manager, 0x286A8D26}).r3, i = 0; c && i < 4000; ++i, guest::ReadU32(c + 0x14, c)) {
+        std::uint32_t object = 0, type = 0, name = 0, flags = 0;
+        float at[3] = {};
+        if (!guest::ReadU32(c + 0xC, object)) break;
+        guest::ReadU32(object + 0x1C, type), guest::ReadU32(object + 0x28, name), guest::ReadU32(object + 0x134, flags), guest::ReadFloats(object + 0x70, at, 3);
+        const std::string line = Format("%08X name %08X flags %X at %.0f %.0f %.0f", object, name, flags, at[0], at[1], at[2]);
+        auto k = std::find_if(kinds.begin(), kinds.end(), [&](const Kind& k) { return only ? false : k.type == type; });
+        if (only && type != only) continue;
+        if (k == kinds.end()) kinds.push_back({type, 1, line});
+        else ++k->count;
+      }
+      std::string out;
+      for (const Kind& k : kinds) out += Format("%08X x%d ", k.type, k.count) + k.first + "\n";
+      return out;
+    });
   }
   // "find <hex words...>": where a run of words sits in the title's heaps.
   if (word == "find") {
@@ -600,9 +691,10 @@ DWORD WINAPI Main(void* self) {
     overlay::Remove();
     return 1;
   }
-  if (!input::Install() || !Hook(g_hud_hook, "hud", kDrawHud, DrawHud) || !Hook(g_draw_hook, "frame", kDrawFrame, DrawFrame)) {
+  if (!input::Install() || !Hook(g_hud_hook, "hud", kDrawHud, DrawHud) || !Hook(g_clock_hook, "clock", kRunTasks, RunTasks) || !Hook(g_draw_hook, "frame", kDrawFrame, DrawFrame)) {
     Log("refused: a hook did not install");
     (void)g_hud_hook.Remove();
+    (void)g_clock_hook.Remove();
     input::Remove();
     window::Remove();
     overlay::Remove();
@@ -618,12 +710,13 @@ DWORD WINAPI Main(void* self) {
 #ifdef DOLLY_DEV
   for (Trace& t : g_traces)
     if (t.function) (void)t.hook.Remove();
+  (void)g_skip.Remove();
 #endif
-  const auto frame = g_draw_hook.Remove(), hud = g_hud_hook.Remove();
+  const auto frame = g_draw_hook.Remove(), hud = g_hud_hook.Remove(), clock = g_clock_hook.Remove();
   const bool window_free = window::Remove(), picture_free = overlay::Remove();
   Log("left: frame hook %s, hud hook %s, window %d, picture %d", frame.ok() ? "removed" : frame.detail.c_str(), hud.ok() ? "removed" : hud.detail.c_str(), window_free, picture_free);
   std::fclose(g_log);
-  if (!frame.ok() || !hud.ok() || !window_free || !picture_free) return 1;  // still in use somewhere, so the code has to stay
+  if (!frame.ok() || !hud.ok() || !clock.ok() || !window_free || !picture_free) return 1;  // still in use somewhere, so the code has to stay
   Sleep(500);  // the import hook's last caller may still be on its way out
   FreeLibraryAndExitThread(static_cast<HMODULE>(self), 0);
 }

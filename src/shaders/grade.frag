@@ -11,7 +11,7 @@ layout(push_constant) uniform Constants {
   vec4 gamma;    // w: saturation
   vec4 gain;     // w: how much of the lookup table
   float lut_size, vignette, grain, bloom;
-  float seed, bars, shoulder, aspect;  // bars: the shape of the film, or 0
+  float seed, bars, shoulder, aspect;  // bars: the shape of the film, or 0; shoulder: the brightest there is
 } k;
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 colour;
@@ -28,7 +28,11 @@ void main() {
   c = FromLight(c + glowing);
   if (k.balance.rgb != vec3(1.0)) c = pow(pow(c, vec3(2.2)) * k.balance.rgb, vec3(1.0 / 2.2));
   c = c * (1.0 + k.gain.rgb) + k.lift.rgb * (1.0 - c);
-  if (k.shoulder > 0.5) c = mix(c, 0.8 + 0.2 * (1.0 - exp(-(c - 0.8) / 0.2)), greaterThan(c, vec3(0.8)));  // bright parts bend instead of clipping
+  if (k.shoulder > 1.001) {  // bright parts bend instead of clipping, and white stays white
+    const vec3 x = max(c - 0.8, 0.0) / 0.2;
+    const float w = (k.shoulder - 0.8) / 0.2;
+    c = min(c, 0.8) + 0.2 * x * (1.0 + x / (w * w)) / (1.0 + x);
+  }
   c = pow(max(c, 0.0), 1.0 / (1.0 + k.gamma.rgb));
   c = (c - 0.45) * (1.0 + k.lift.w) + 0.45;
   c = clamp(mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, 1.0 + k.gamma.w), 0.0, 1.0);

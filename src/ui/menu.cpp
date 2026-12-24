@@ -13,6 +13,7 @@
 #include "plugin/camera.h"
 #include "plugin/director.h"
 #include "plugin/effects.h"
+#include "plugin/exporter.h"
 #include "plugin/looks.h"
 #include "ui/keys.h"
 #include "ui/rows.h"
@@ -20,13 +21,13 @@
 
 namespace dolly::ui {
 namespace {
-std::string g_said, g_last_note;
+std::string g_said, g_last_note, g_last_export;
 ULONGLONG g_said_until = 0;
 int g_key = -1;         // the chosen key
 double g_key_time = 0;  // and its time, which finds it again when the order changes
 int g_dragging = -1;
 double g_drag_time = 0;
-enum Tab { kCameraTab, kPathTab, kLookTab, kGameTab, kFilesTab, kSettingsTab, kTabs };
+enum Tab { kCameraTab, kPathTab, kLookTab, kWorldTab, kFilesTab, kExportTab, kSettingsTab, kTabs };
 int g_tab = kCameraTab;
 bool g_scrubbing = false, g_fresh = true;
 bool g_refresh = true;  // the lists of saved files
@@ -44,10 +45,15 @@ void Pick(const std::vector<Key>& keys, double time, double within = 1e-4) {
     if (std::fabs(keys[i].time - time) < within) g_key = i, g_key_time = keys[i].time;
 }
 // A slider whose change counts when it is let go, so a drag is one step to undo.
+int g_opened = 0;  // how many times the menu came up
 struct Drag {
   float value = 0;
   bool held = false;
-  void Follow(float now) { if (!held) value = now; }
+  int since = 0;
+  void Follow(float now) {
+    if (since != g_opened) held = false, since = g_opened;  // the menu closed under it
+    if (!held) value = now;
+  }
   bool Done(float now) {
     const bool changed = std::fabs(value - now) > 1e-4f;
     held = changed && ImGui::IsMouseDown(0);
@@ -209,6 +215,13 @@ void PathList(const Stage& s, const director::Status& d) {
   if (Action("Delete this key", kRust) && Run(s, Format("key del %d", g_key))) g_key = -1;
 }
 
+void NeedsDepth(const char* what) {
+  static ULONGLONG since = 0, drawn = 0;
+  const ULONGLONG now = GetTickCount64();
+  if (effects::DepthSeen() || now > drawn + 500) since = now;  // it takes a moment to arrive
+  drawn = now;
+  if (now > since + 1500) Hint(Format("%s needs anti-aliasing. Turn on 2x or 4x in the game's launcher.", what).c_str());
+}
 void LookList(const Stage& s) {
   const Look look = looks::Get();
   const auto set = [&](const char* name, float v) { Run(s, Format("look set %s %.4f", name, v)); };
@@ -219,7 +232,7 @@ void LookList(const Stage& s) {
   };
   Title("LOOK");
   if (Switch("Look", look.on, "On", "Off")) Run(s, Format("look on %d", !look.on));
-  if (!look.on) Hint("Off shows the game's own picture. Nothing you set is lost.");
+  if (!look.on) Hint("Off shows the game's own colours and focus. Nothing you set is lost.");
   ImGui::BeginDisabled(!look.on);
   Section("FOCUS");
   const char* const sharp[] = {"Everything", "Skater", "Distance"};
@@ -232,9 +245,7 @@ void LookList(const Stage& s) {
   if (look.focus) {
     if (float v = look.distance; !look.on_skater && LogSlider("Distance", v, 0.3f, 200, 5, Metres(v))) set("distance", v);
     if (float v = look.aperture; LogSlider("Aperture", v, 0.2f, 22, 1.4f, Format(v < 10 ? "f/%.1f" : "f/%.0f", v))) set("aperture", v);
-    static ULONGLONG since = 0;
-    if (effects::DepthSeen() || !look.on) since = GetTickCount64();
-    if (GetTickCount64() > since + 1500) Hint("Focus needs anti-aliasing. Turn on 2x or 4x in the game's launcher.");
+    NeedsDepth("Focus");
   }
   Section("COLOUR");
   if (float v = look.exposure; Slider("Exposure", v, -4, 4, 0, Format(std::fabs(v) < 0.005f ? "0" : "%+.2f", v))) set("exposure", std::fabs(v) < 0.06f ? 0 : v);
@@ -274,15 +285,55 @@ void LookList(const Stage& s) {
     if (std::fabs(look.bars - shapes[i]) < 0.01f) shape = i;
   if (const int p = Stepper("Shape", shape_names, 6, shape); p >= 0) set("bars", shapes[p]);
   ImGui::EndDisabled();
-  if (!(look == Look{}) && Action("Back to the game's own look", kRust)) Run(s, "look reset");
+  Look plain;
+  plain.world = look.world;  // that has its own tab
+  if (!(look == plain) && Action("Back to the game's own look", kRust)) Run(s, "look reset");
 }
 
-void GameList(const Stage& s) {
-  Title("GAME");
-  if (Switch("Freeze", s.frozen, "On", "Off", Caps("freeze").c_str())) Run(s, Format("freeze %d", !s.frozen));
+void WorldList(const Stage& s) {
+  const World& world = looks::Get().world;
+  const auto set = [&](const char* name, float v) { Run(s, Format("look set %s %.4f", name, v)); };
+  // Lets go of nothing when it is close to it.
+  const auto near_zero = [](float v, float range) { return std::fabs(v) < range * 0.015f ? 0 : v; };
+  Title("WORLD");
+  Section("SUN");
+  if (float v = world.sun_turn; Slider("Direction", v, -180, 180, 0, Format(std::fabs(v) < 0.5f ? "0\xC2\xB0" : "%+.0f\xC2\xB0", v))) set("sun.turn", near_zero(v, 180));
+  if (float v = world.sun_height; Slider("Height", v, -90, 90, 0, Format(std::fabs(v) < 0.5f ? "0\xC2\xB0" : "%+.0f\xC2\xB0", v))) set("sun.height", near_zero(v, 90));
+  const auto lamp = [&](const char* light, float how_bright, const char* warmth, float how_warm) {
+    if (float v = how_bright; Slider("Light", v, -4, 4, 0, Format(std::fabs(v) < 0.005f ? "0" : "%+.2f", v))) set(light, near_zero(v, 4));
+    if (float v = how_warm; Slider("Warmth", v, -1, 1, 0, Format(std::fabs(v) < 0.005f ? "0" : "%+.0f", v * 100))) set(warmth, near_zero(v, 1));
+  };
+  lamp("sun.light", world.sun_light, "sun.warmth", world.sun_warmth);
+  Section("SKY LIGHT");
+  ImGui::PushID("sky");
+  lamp("sky.light", world.sky_light, "sky.warmth", world.sky_warmth);
+  ImGui::PopID();
+  Section("FOG");
+  if (Switch("Fog", world.fog != 0, "On", "Off")) set("fog", world.fog ? 0.f : 1.f);
+  if (world.fog) {
+    if (float v = world.fog_distance; LogSlider("Distance", v, 2, 1000, 120, Metres(v))) set("fog.distance", v);
+    NeedsDepth("Fog");
+    const auto part = [&](const char* label, const char* name, float v, float usual) {
+      if (Slider(label, v, 0, 1, usual, Format("%.0f", v * 100))) set(name, v);
+    };
+    part("Strength", "fog.strength", world.fog_strength, 0.6f);
+    part("Red", "fog.red", world.fog_colour[0], 0.72f);
+    part("Green", "fog.green", world.fog_colour[1], 0.78f);
+    part("Blue", "fog.blue", world.fog_colour[2], 0.84f);
+  }
+  Section("IN THE PICTURE");
+  const auto who = [&](const char* label, const char* name, float hidden) {
+    if (Switch(label, hidden != 0, "Hidden", "Shown")) set(name, hidden ? 0.f : 1.f);
+  };
+  who("People", "no.people", world.no_people);
+  who("Cars", "no.cars", world.no_cars);
+  who("Skater", "no.skater", world.no_skater);
   if (Switch("Game HUD", !s.hud, "Hidden", "Shown")) Run(s, Format("hud %d", !s.hud));
+  Section("TIME");
+  if (Switch("Freeze", s.frozen, "On", "Off", Caps("freeze").c_str())) Run(s, Format("freeze %d", !s.frozen));
   float speed = s.speed * 100;
   if (Slider("Game speed", speed, 5, 200, 100, Format("%.0f%%", speed))) Run(s, Format("speed %.3f", speed / 100));
+  if (!(world == World{}) && Action("Back to the game's own world", kRust)) Run(s, "look reset world");
 }
 
 // Saving and opening, for takes and for paths. Nothing is replaced or lost without a second click.
@@ -333,6 +384,18 @@ void SaveAll(const Stage& s) {
   Say(!all.empty() ? all + "." : d.frames || !d.path->keys().empty() ? "Everything is saved already." : "There is nothing to save yet.");
 }
 
+// Undo can bring back the path from before another was opened. Then it is not that other file's path any more.
+struct PathName {
+  std::string path, name;
+};
+std::vector<PathName> g_path_names;
+void StepPath(const Stage& s, bool back) {
+  if (!Run(s, back ? "path undo" : "path redo") || g_path_names.empty()) return;
+  const std::string now = director::Get().path->Save();
+  for (auto p = g_path_names.rbegin(); p != g_path_names.rend(); ++p)
+    if (p->path == now) return static_cast<void>(g_paths.open = p->name);
+}
+
 void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_save) {
   ImGui::PushID(f.word);
   if (GetTickCount64() > f.asked_at + 4000) f.asked = -2;
@@ -350,8 +413,10 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
     const char* const does = f.asked == -1 ? "Replace it?" : "Save";
     const float wide = Width(size, does) + 2 * 17 * g, left = r.b.x - (kInset - 17) * g - wide;
     Field(r, from, left - 14 * g);
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, false);  // or it could not be given the keyboard
     if (take && g_name_it) ImGui::SetKeyboardFocusHere(), g_name_it = false;
     if (ImGui::InputText("##name", f.name, sizeof f.name)) f.asked = -2;
+    ImGui::PopItemFlag();
     EndField(r, from, left - 14 * g, back);
     ImGui::BeginDisabled(!can_save);
     ImGui::SetCursorScreenPos({left, r.a.y});
@@ -389,10 +454,20 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
       if (unsaved && !asked) {
         ask(i);
       } else if (asked && !sure) {
+      } else if (&f == &g_paths) {
+        const PathName before{d.path->Save(), f.open};
+        if (Run(s, "path load " + f.names[i])) {
+          std::snprintf(f.name, sizeof f.name, "%s", f.names[i].c_str());
+          f.open = f.names[i];
+          g_key = -1;
+          Kept(director::Get(), f);
+          g_path_names.push_back(before);
+          g_path_names.push_back({director::Get().path->Save(), f.open});
+        }
       } else if (f.asked = -2, (!take || !d.playing || Run(s, "play 0")) && Run(s, std::string(f.word) + " load " + f.names[i])) {
         std::snprintf(f.name, sizeof f.name, "%s", f.names[i].c_str());
         f.open = f.names[i];
-        if (&f != &g_looks) g_key = -1;
+        if (take) g_key = -1;
         Kept(director::Get(), f);
       }
     }
@@ -411,6 +486,38 @@ void FilesList(const Stage& s, const director::Status& d) {
   ShelfList(s, director::Get(), g_looks, true);
   Section("FOLDER");
   if (Action("Open Dolly's folder")) Run(s, "folder");
+}
+
+void ExportList(const Stage& s, const director::Status& d) {
+  const exporter::Settings x = exporter::Get();
+  Title("EXPORT");
+  const char* const parts[] = {"Camera path", "Whole take"};
+  if (const int p = Choice("Film", parts, 2, x.whole); p >= 0) Run(s, Format("export whole %d", p));
+  const char* const kinds[] = {"MP4 movie", "PNG pictures"};
+  if (const int p = Choice("Save as", kinds, 2, x.pictures); p >= 0) Run(s, Format("export pictures %d", p));
+  constexpr int rates[] = {24, 25, 30, 50, 60, 120};
+  const char* const rate_names[] = {"24", "25", "30", "50", "60", "120"};
+  int rate = 4;
+  for (int i = 0; i < 6; ++i)
+    if (x.fps == rates[i]) rate = i;
+  if (const int p = Stepper("Pictures a second", rate_names, 6, rate); p >= 0) Run(s, Format("export fps %d", rates[p]));
+  constexpr int moments[] = {1, 4, 8, 16, 32};
+  const char* const moment_names[] = {"Off", "Draft", "Good", "Fine", "Finest"};
+  int blur = 0;
+  for (int i = 0; i < 5; ++i)
+    if (x.blur == moments[i]) blur = i;
+  if (const int p = Stepper("Motion blur", moment_names, 5, blur); p >= 0) Run(s, Format("export blur %d", moments[p]));
+  const int count = exporter::Pictures();
+  if (count) {
+    // Seven drawn frames for each moment, 60 a second.
+    const double seconds = count * x.blur * 7 / 60.0;
+    Hint(Format("%s of film at %.0f x %.0f, %d pictures. Takes about %s.", Clock(count / static_cast<double>(x.fps)).c_str(), Screen().x, Screen().y, count,
+                seconds < 90 ? Format("%.0f seconds", std::max(seconds, 1.0)).c_str() : Format("%.0f minutes", seconds / 60).c_str()).c_str());
+    if (Action("Export", kRust)) Run(s, "export start");
+  } else {
+    Hint(((d.frames ? "Add two keys to the camera path first, or film the whole take. " + Word("key") : "Record a line first, or open one under FILES. " + Word("record")) + (d.frames ? " adds a key." : " records.")).c_str());
+  }
+  if (Action("Open the Videos folder")) Run(s, "export folder");
 }
 
 void List(const Stage& s, float top, float bottom) {
@@ -436,8 +543,9 @@ void List(const Stage& s, float top, float bottom) {
   if (g_tab == kCameraTab) CameraList(s, d);
   if (g_tab == kPathTab) PathList(s, d);
   if (g_tab == kLookTab) LookList(s);
-  if (g_tab == kGameTab) GameList(s);
+  if (g_tab == kWorldTab) WorldList(s);
   if (g_tab == kFilesTab) FilesList(s, d);
+  if (g_tab == kExportTab) ExportList(s, d);
   if (g_tab == kSettingsTab) KeysList();
   ImGui::PopClipRect();
   ImGui::EndChild();
@@ -460,7 +568,7 @@ float Tabs(const Stage& s, const director::Status& d) {
   list->AddRectFilled({0, top}, {wide, top + line}, kRed);
   list->AddRectFilled({0, top + line}, {wide, top + line + height}, kNight);
   list->AddRectFilled({0, top + line + height}, {wide, top + 2 * line + height}, kRed);
-  const char* const names[kTabs] = {"CAMERA", "PATH", "LOOK", "GAME", "FILES", "SETTINGS"};
+  const char* const names[kTabs] = {"CAMERA", "PATH", "LOOK", "WORLD", "FILES", "EXPORT", "SETTINGS"};
   constexpr float pad = 31;
   float x = (kMargin + kInset - pad) * g;
   for (int i = 0; i < kTabs; ++i) {
@@ -757,7 +865,8 @@ float Bottom(const Stage& s) {
 void Signs(const Stage& s, float bottom) {
   const director::Status d = director::Get();
   const bool said = GetTickCount64() < g_said_until;
-  if (!said && (!d.recording || s.open || s.clean)) return;
+  const exporter::Status film = exporter::Now();
+  if (!said && !film.running && (!d.recording || s.open || s.clean)) return;
   ImDrawList* list = ImGui::GetForegroundDrawList();
   const float size = 28 * g;
   // Words, with what stands in brackets drawn as keys.
@@ -775,7 +884,13 @@ void Signs(const Stage& s, float bottom) {
     }
     return x - start;
   };
-  if (said) {
+  if (film.running) {
+    // Only on the screen, never in the film.
+    const std::string text = Format("EXPORTING %d%%   %d of %d%s   ", film.done * 100 / std::max(film.all, 1), film.done, film.all, film.left < 0 ? "" : ("   " + Clock(film.left).substr(0, Clock(film.left).size() - 3) + " left").c_str()) + "[@stop] STOP";
+    const float w = line(0, 0, text, true), y = Screen().y - 60 * g, left = (Screen().x - w) / 2;
+    PaintLong(list, art::kSwatch, {left - 44 * g, y - 27 * g}, {left + w + 44 * g, y + 27 * g}, kRed);
+    line(left, y, text, false);
+  } else if (said) {
     const float w = line(0, 0, g_said, true), y = bottom - 46 * g, x = (Screen().x - w) / 2;
     PaintLong(list, art::kBlack, {x - 44 * g, y - 25 * g}, {x + w + 44 * g, y + 25 * g}, IM_COL32(255, 255, 255, 225));
     line(x, y, g_said, false);
@@ -798,8 +913,8 @@ void Say(const std::string& text) {
 bool Run(const Stage& s, const std::string& command) {
   const std::string reply = s.run(command);
   const bool ok = reply.rfind("error: ", 0) != 0;
-  if (!ok) {
-    std::string why = reply.substr(7);
+  if (!ok || reply.rfind("note: ", 0) == 0) {
+    std::string why = reply.substr(ok ? 6 : 7);
     if (!why.empty()) why[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(why[0])));
     if (!why.empty() && std::isalnum(static_cast<unsigned char>(why.back()))) why += '.';
     Say(why);
@@ -812,6 +927,10 @@ bool HasSigns() {
   if (d.note != g_last_note) {
     g_last_note = d.note;
     if (!d.note.empty()) Say(d.note);
+  }
+  if (const std::string note = exporter::Now().note; note != g_last_export) {
+    g_last_export = note;
+    if (!note.empty()) Say(note);
   }
   return d.recording || GetTickCount64() < g_said_until;
 }
@@ -863,16 +982,20 @@ void Do(const Stage& s, std::string_view id, bool repeat) {
     if (chosen < 0) Say("There is no key here. [@prev-key] [@next-key] jump to one.");
     else RemoveKey(s, chosen);
   } else if (is("prev-key", "next-key")) JumpToKey(s, is("next-key"));
-  else if (is("step-back", "step-forward")) Scrub(s, d.clock + (is("step-back") ? -1 : 1) / 60.0);
+  else if (is("step-back", "step-forward")) Scrub(s, (d.playing ? d.clock : 0) + (is("step-back") ? -1 : 1) / 60.0);
   else if (is("to-start", "to-end")) Scrub(s, is("to-start") ? 0 : d.length);
   else if (is("camera-view")) View(d) == 2 ? static_cast<void>(Run(s, "view own")) : LookThroughPath(s);
-  else if (is("undo", "redo")) Run(s, is("undo") ? "path undo" : "path redo");
+  else if (is("undo", "redo")) StepPath(s, is("undo"));
   else if (is("save-film")) SaveAll(s);
   else if (is("save-film-as")) show(kFilesTab), g_name_it = true;
   else if (is("open-film")) show(kFilesTab);
   else if (is("settings")) show(kSettingsTab);
   else if (is("palette")) {
-    if (PaletteOpen()) return ClosePalette();
+    if (PaletteOpen()) {
+      ClosePalette();
+      if (std::exchange(g_fly_after, false)) Run(s, "fly 1");
+      return;
+    }
     const bool flew = s.flying || !s.open;
     show(g_tab);
     g_fly_after = flew;
@@ -884,7 +1007,8 @@ void Do(const Stage& s, std::string_view id, bool repeat) {
   else if (is("tab-camera")) show(kCameraTab);
   else if (is("tab-path")) show(kPathTab);
   else if (is("tab-look")) show(kLookTab);
-  else if (is("tab-game")) show(kGameTab);
+  else if (is("tab-world")) show(kWorldTab);
+  else if (is("export")) show(kExportTab);
   else if (is("look")) Run(s, looks::Get().on ? "look on 0" : "look on 1");
 }
 
@@ -900,6 +1024,7 @@ void Draw(const Stage& stage, float scale) {
   g = scale;
   if (g_fresh) {
     ImGui::ClearActiveID();
+    ++g_opened;
     g_dragging = -1;
     g_scrubbing = g_fresh = false;
     g_up = g_out = 0;
@@ -917,7 +1042,7 @@ void Draw(const Stage& stage, float scale) {
     bottom = Bottom(stage);
     const bool searching = PaletteOpen();
     Palette(stage);
-    if (searching && !PaletteOpen() && std::exchange(g_fly_after, false)) Run(stage, "fly 1");
+    if (searching && !PaletteOpen() && std::exchange(g_fly_after, false) && camera::Free()) Run(stage, "fly 1");
   }
   Signs(stage, bottom);
 }

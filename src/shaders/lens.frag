@@ -23,7 +23,7 @@ void main() {
   const float here = Near(uv), own = Circle(here);
   vec3 sum = ToLight(textureLod(picture, uv, 0.0).rgb);
   float count = 1.0, angle = 0.0, reached = 0.0;
-  for (float radius = k.grow; radius < k.limit; radius += k.grow / radius) {
+  for (float radius = sqrt(k.grow); radius < k.limit; radius += k.grow / radius) {
     angle += 2.39996323;
     const vec2 at = uv + vec2(cos(angle), sin(angle)) * k.texel * radius;
     const float there = Near(at);
