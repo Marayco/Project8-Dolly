@@ -1,5 +1,6 @@
 #pragma once
 // The take, its playback, and the camera path over it. Everything here runs on the title's own thread.
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -12,7 +13,7 @@ namespace dolly::director {
 bool Command(PPCContext& ctx, const std::string& line, std::string& reply);
 std::string Describe();
 struct Status {
-  bool recording = false, playing = false, paused = false, loop = true, use_path = true;
+  bool recording = false, playing = false, paused = false, loop = true, use_path = true, cinematic = false;
   double clock = 0, length = 0;
   std::size_t frames = 0;
   float rate = 1;
@@ -20,7 +21,16 @@ struct Status {
   std::string note;  // why something stopped, or did not start
 };
 Status Get();
-std::vector<std::string> Names(const char* folder);  // saved "takes" or "paths"
+std::filesystem::path Folder();  // the user's own Dolly folder
+std::vector<std::string> Names(const char* folder);  // saved "takes", "paths" or "looks", or the "luts" someone put there
+// The file for a name typed by hand. Makes the folder.
+bool FileFor(const char* folder, const std::string& name, std::filesystem::path& out, std::string& problem);
+bool WriteFile(const std::filesystem::path& file, const std::string& text);  // whole, or not at all
+bool ReadFile(const std::filesystem::path& file, std::string& text);
+// Where the skater is, played back or live. False when there is none.
+bool SkaterAt(PPCContext& ctx, Vec3& out);
+// How far away the path wants the picture sharp, when the path is what is shown and some of its keys say so. The others use the usual.
+bool PathFocus(float usual, float& out);
 
 // Around one drawn frame. game_seconds is how far the title's clock moved, real_seconds how far ours did.
 void BeforeDraw(PPCContext& ctx, const camera::Shot& title, float game_seconds, float real_seconds);

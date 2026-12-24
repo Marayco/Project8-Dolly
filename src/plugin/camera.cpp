@@ -17,7 +17,9 @@ Shot g_shot, g_drawn;
 Vec3 g_velocity;
 Vec3 g_pending;  // yaw and pitch the mouse asked for and the camera has not made yet
 float g_roll = 0, g_zoom = 0;
+bool g_level = false;
 std::uint32_t g_camera = 0;
+float g_near = 0.1f, g_far = 1000;
 std::uint8_t g_saved[kSavedSize];
 
 // The player's view is the first active viewport the title draws the world for; 0x1800 marks helper views.
@@ -50,11 +52,17 @@ void SetFree(bool on) {
 }
 bool Free() { return g_free; }
 Shot Current() { return g_drawn; }
+void Planes(float& near_plane, float& far_plane) { near_plane = g_near, far_plane = g_far; }
 void Place(const Shot& shot) {
   g_shot = shot;
   g_velocity = {};
   g_pending = {};
   g_roll = g_zoom = 0;
+  g_level = false;
+}
+void Level() {
+  g_shot.angles.roll = std::remainder(g_shot.angles.roll, 2 * kPi);
+  g_level = true;
 }
 
 void Fly(const Flight& f, float seconds) {
@@ -78,6 +86,11 @@ void Fly(const Flight& f, float seconds) {
   g_shot.angles.yaw -= turn.x;
   g_shot.angles.pitch = std::clamp(g_shot.angles.pitch - turn.y, -1.55f, 1.55f);
   g_shot.angles.roll += g_roll * seconds;
+  if (f.roll) g_level = false;
+  if (g_level) {
+    g_shot.angles.roll -= g_shot.angles.roll * ease(0.07f);
+    if (std::fabs(g_shot.angles.roll) < 1e-4f) g_shot.angles.roll = 0, g_roll = 0, g_level = false;
+  }
   g_shot.fov = std::clamp(g_shot.fov * std::exp(-zoom), 5.f, 140.f);
 }
 
@@ -85,6 +98,8 @@ bool Observe(Shot& title) {
   g_camera = MainCamera();
   if (g_camera && !ReadShot(g_camera, title)) g_camera = 0;
   if (g_camera) g_drawn = title;
+  float planes[2];
+  if (g_camera && guest::ReadFloat(g_camera + 0xCC, planes[0]) && guest::ReadFloat(g_camera + 0xD0, planes[1]) && planes[0] > 0 && planes[1] > planes[0]) g_near = planes[0], g_far = planes[1];
   return g_camera != 0;
 }
 

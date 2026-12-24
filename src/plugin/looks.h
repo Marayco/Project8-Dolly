@@ -1,0 +1,14 @@
+#pragma once
+// The look in use: its commands, its files, and what it means for the frame at hand.
+#include <string>
+
+#include "core/look.h"
+#include "plugin/ppc.h"
+
+namespace dolly::looks {
+bool Command(const std::string& line, std::string& reply);  // false when it is not one of these
+const Look& Get();
+void Frame(PPCContext& ctx, double clock);  // once a drawn frame, after the camera is known
+float FocusNow();  // how far away the picture is sharp, in metres
+void Leave();
+}  // namespace dolly::looks

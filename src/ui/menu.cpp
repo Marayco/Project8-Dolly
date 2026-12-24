@@ -5,12 +5,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "plugin/camera.h"
 #include "plugin/director.h"
+#include "plugin/effects.h"
+#include "plugin/looks.h"
+#include "ui/keys.h"
+#include "ui/rows.h"
 #include "ui/style.h"
 
 namespace dolly::ui {
@@ -21,19 +26,16 @@ int g_key = -1;         // the chosen key
 double g_key_time = 0;  // and its time, which finds it again when the order changes
 int g_dragging = -1;
 double g_drag_time = 0;
-enum Tab { kCameraTab, kPathTab, kGameTab, kFilesTab, kTabs };
+enum Tab { kCameraTab, kPathTab, kLookTab, kGameTab, kFilesTab, kSettingsTab, kTabs };
 int g_tab = kCameraTab;
 bool g_scrubbing = false, g_fresh = true;
 bool g_refresh = true;  // the lists of saved files
-float g = 1;            // interface scale
+std::vector<std::string> g_luts;
+bool g_name_it = false;  // the name of the take is about to be typed
+bool g_fly_after = false;  // the search was opened while flying
 float g_up = 0;         // the bars have come in, 0 to 1
 float g_out = 0;        // the list has come in, 0 to 1
 
-std::string Format(const char* format, auto... values) {
-  char text[256];
-  std::snprintf(text, sizeof text, format, values...);
-  return text;
-}
 std::string Clock(double t) { return Format("%d:%05.2f", static_cast<int>(t) / 60, std::fmod(t, 60.0)); }
 float Ease(float t) { return 1 - (1 - t) * (1 - t) * (1 - t); }
 void Pick(const std::vector<Key>& keys, double time, double within = 1e-4) {
@@ -41,6 +43,25 @@ void Pick(const std::vector<Key>& keys, double time, double within = 1e-4) {
   for (int i = 0; i < static_cast<int>(keys.size()); ++i)
     if (std::fabs(keys[i].time - time) < within) g_key = i, g_key_time = keys[i].time;
 }
+// A slider whose change counts when it is let go, so a drag is one step to undo.
+struct Drag {
+  float value = 0;
+  bool held = false;
+  void Follow(float now) { if (!held) value = now; }
+  bool Done(float now) {
+    const bool changed = std::fabs(value - now) > 1e-4f;
+    held = changed && ImGui::IsMouseDown(0);
+    return changed && !held;
+  }
+};
+// Even steps of a factor: as much room from 1 to 2 metres as from 50 to 100.
+bool LogSlider(const char* label, float& value, float low, float high, float usual, const std::string& shown) {
+  float at = std::log(std::clamp(value, low, high) / low);
+  if (!Slider(label, at, 0, std::log(high / low), std::log(usual / low), shown)) return false;
+  value = low * std::exp(at);
+  return true;
+}
+std::string Metres(float v) { return Format(v < 10 ? "%.2f m" : v < 100 ? "%.1f m" : "%.0f m", v); }
 ImVec2 Screen() { return ImGui::GetIO().DisplaySize; }
 
 constexpr ImGuiWindowFlags kBare = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav |
@@ -52,175 +73,65 @@ ImDrawList* Begin(const char* name, ImVec2 at, ImVec2 size, bool usable) {
   return ImGui::GetWindowDrawList();
 }
 
-constexpr float kMargin = 60;  // everything starts and ends this far from the sides
-constexpr float kInset = 20;   // and words this far into a row
-
-// ---- the rows of the list, like the ones on the game's own selection screens
-constexpr float kRowHeight = 40, kGap = 3, kText = 25;
-constexpr float kListWidth = 480;
-struct Row {
-  ImVec2 a, b;
-  bool pressed = false, hovered = false, held = false, started = false;
-  float middle = 0;
-  ImDrawList* list = nullptr;
-};
-Row Strip(const char* id, bool lit, bool clickable = true) {
-  Row r;
-  r.list = ImGui::GetWindowDrawList();
-  r.a = ImGui::GetCursorScreenPos();
-  r.b = {r.a.x + ImGui::GetContentRegionAvail().x, r.a.y + std::round(kRowHeight * g)};
-  r.middle = (r.a.y + r.b.y) / 2;
-  if (clickable) {
-    ImGui::SetNextItemAllowOverlap();
-    r.pressed = ImGui::InvisibleButton(id, {r.b.x - r.a.x, r.b.y - r.a.y});
-    r.hovered = ImGui::IsItemHovered();
-    r.held = ImGui::IsItemActive();
-    r.started = ImGui::IsItemActivated();
-  } else {
-    ImGui::Dummy({r.b.x - r.a.x, r.b.y - r.a.y});
-  }
-  ImGui::Dummy({0, std::round(kGap * g)});
-  Paint(r.list, art::kRow, r.a, r.b, lit ? kDeepRed : r.hovered ? IM_COL32_WHITE : IM_COL32(226, 226, 226, 240));
-  if (r.hovered && !lit) r.list->AddRectFilled(r.a, {r.a.x + std::round(5 * g), r.b.y}, kRed);
-  return r;
-}
-float Inset(const Row& r) { return r.a.x + (kInset + (r.hovered ? 4 : 0)) * g; }
-void Label(const Row& r, const char* text, ImU32 colour = kInk) { Write(r.list, Inset(r), r.middle, kText * g, colour, text); }
-
-// The number fills the row from the left, the way paint would. Double-click puts back the usual value.
-bool Slider(const char* label, float& value, float low, float high, float usual, const std::string& shown) {
-  const Row r = Strip(label, false);
-  bool changed = false;
-  const auto place = [&](float v) { return std::round(r.a.x + std::clamp((v - low) / (high - low), 0.f, 1.f) * (r.b.x - r.a.x)); };
-  if (r.held && ImGui::GetIO().MouseClickedLastCount[0] < 2 && (r.started || ImGui::GetIO().MouseDelta.x != 0)) {
-    const float share = std::clamp((ImGui::GetIO().MousePos.x - r.a.x) / (r.b.x - r.a.x), 0.f, 1.f);
-    value = low + share * (high - low);
-    changed = true;
-  }
-  if (r.hovered && ImGui::IsMouseDoubleClicked(0)) value = usual, changed = true;
-  // What can go both ways is filled from its middle.
-  const float cut = place(value), zero = low < 0 && high > 0 ? place(0) : r.a.x, from = std::min(cut, zero), to = std::max(cut, zero);
-  const auto words = [&](ImU32 colour) {
-    Label(r, label, colour);
-    Write(r.list, r.b.x - kInset * g, r.middle, kText * g, colour, shown, Align::Right);
-  };
-  words(kInk);
-  const float mark = place(usual);
-  r.list->AddRectFilled({mark - g, r.b.y - 7 * g}, {mark + g, r.b.y}, ImGui::GetColorU32(IM_COL32(0, 34, 46, 120)));
-  if (to > from) {
-    r.list->PushClipRect({from, r.a.y}, {to, r.b.y}, true);
-    Paint(r.list, art::kRow, r.a, r.b, r.hovered ? IM_COL32(74, 104, 168, 255) : IM_COL32(60, 86, 142, 255));
-    words(kLight);
-    r.list->PopClipRect();
-  }
-  r.list->AddRectFilled({cut - std::round(1.5f * g), r.a.y - g}, {cut + std::round(1.5f * g), r.b.y + g}, ImGui::GetColorU32(kInk));
-  return changed;
-}
-
-// One of a few, side by side. Returns the one that was clicked, or -1.
-int Choice(const char* label, const char* const* names, int count, int chosen) {
-  const Row r = Strip(label, false, false);
-  Label(r, label);
-  int picked = -1;
-  const float pad = 17 * g, size = kText * g;
-  float x = r.b.x - (kInset - pad / g) * g;
-  for (int i = count - 1; i >= 0; --i) {
-    const float w = Width(size, names[i]) + 2 * pad;
-    x -= w;
-    ImGui::PushID(i);
-    const ImVec2 keep = ImGui::GetCursorScreenPos();
-    ImGui::SetCursorScreenPos({x, r.a.y});
-    if (ImGui::InvisibleButton(label, {w, r.b.y - r.a.y})) picked = i;
-    const bool over = ImGui::IsItemHovered();
-    ImGui::SetCursorScreenPos(keep);
-    ImGui::PopID();
-    if (i == chosen) PaintLong(r.list, art::kSwatch, {x, r.a.y + 2 * g}, {x + w, r.b.y - 2 * g}, kRed);
-    Write(r.list, x + w / 2, r.middle, size, i == chosen ? kLight : over ? kRed : kInk, names[i], Align::Middle);
-  }
-  ImGui::Dummy({});
-  return picked;
-}
-
-bool Switch(const char* label, bool on, const char* yes, const char* no, const char* key = nullptr) {
-  const Row r = Strip(label, on);
-  Label(r, label, on ? kLight : kInk);
-  if (key) Keys(r.list, Inset(r) + Width(kText * g, label) + 12 * g, r.middle, 17 * g, key);
-  Write(r.list, r.b.x - kInset * g, r.middle, kText * g, on ? kLight : kInk, on ? yes : no, Align::Right);
-  return r.pressed;
-}
-
-bool Action(const char* label, ImU32 colour = kInk) {
-  const Row r = Strip(label, false);
-  Label(r, label, colour);
-  const float x = r.b.x - kInset * g, t = 6 * g;
-  r.list->AddTriangleFilled({x, r.middle}, {x - t * 1.3f, r.middle + t}, {x - t * 1.3f, r.middle - t}, ImGui::GetColorU32(r.hovered ? kRed : colour));
-  return r.pressed;
-}
-
-// Steps through more choices than fit side by side.
-int Stepper(const char* label, const char* const* names, int count, int chosen) {
-  const Row r = Strip(label, false);
-  Label(r, label);
-  const float right = r.b.x - kInset * g, left = r.b.x - 236 * g, t = 6 * g, mouse = ImGui::GetIO().MousePos.x;
-  const bool back = r.hovered && mouse < (left + right) / 2, on = r.hovered && !back;
-  r.list->AddTriangleFilled({left, r.middle}, {left + t * 1.3f, r.middle - t}, {left + t * 1.3f, r.middle + t}, ImGui::GetColorU32(back ? kRed : kInk));
-  r.list->AddTriangleFilled({right, r.middle}, {right - t * 1.3f, r.middle + t}, {right - t * 1.3f, r.middle - t}, ImGui::GetColorU32(on ? kRed : kInk));
-  Write(r.list, (left + right) / 2, r.middle, kText * g, kInk, names[chosen], Align::Middle);
-  return r.pressed ? (chosen + (back ? count - 1 : 1)) % count : -1;
-}
-
-// Room for something typed at the right of a row.
-void Field(const Row& r, float from, float to) {
-  const float size = kText * g;
-  ImGui::PushFont(nullptr, kText);
-  ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0, std::floor((r.b.y - r.a.y - size) / 2 + 1.5f * g)});
-  ImGui::SetCursorScreenPos({from, r.a.y});
-  ImGui::SetNextItemWidth(to - from);
-}
-void EndField(const Row& r, float from, float to, ImVec2 back) {
-  const bool active = ImGui::IsItemActive(), over = ImGui::IsItemHovered();
-  r.list->AddRectFilled({from, r.b.y - 6 * g}, {to, r.b.y - (active ? 3.5f : 4.5f) * g}, ImGui::GetColorU32(active || over ? kRed : IM_COL32(0, 34, 46, 90)));
-  ImGui::PopStyleVar();
-  ImGui::PopFont();
-  ImGui::SetCursorScreenPos(back);
-  ImGui::Dummy({});
-}
-
-void Title(const char* text) {
-  ImDrawList* list = ImGui::GetWindowDrawList();
-  const ImVec2 a = ImGui::GetCursorScreenPos();
-  const float h = std::round(50 * g), w = ImGui::GetContentRegionAvail().x;
-  PaintLong(list, art::kHeader, {a.x - 14 * g, a.y}, {a.x + w + 100 * g, a.y + h}, kMaroon, 0.1f, 0.6f);
-  Write(list, a.x + kInset * g, a.y + h / 2, 38 * g, kLight, text);
-  ImGui::Dummy({w, h + std::round(6 * g)});
-}
-void Section(const char* text) {
-  const ImVec2 a = ImGui::GetCursorScreenPos();
-  const float h = std::round(38 * g);
-  Write(ImGui::GetWindowDrawList(), a.x + kInset * g, a.y + h * 0.56f, 28 * g, kRust, text);
-  ImGui::Dummy({1, h});
-}
-void Hint(const char* text) {
-  const float size = 23 * g, wide = ImGui::GetContentRegionAvail().x - 2 * kInset * g;
-  const ImVec2 a = ImGui::GetCursorScreenPos();
-  ImGui::GetWindowDrawList()->AddText(nullptr, size, {a.x + kInset * g, a.y + 6 * g}, ImGui::GetColorU32(kInk), text, nullptr, wide);
-  ImGui::Dummy({1, ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, wide, text).y + 14 * g});
-}
-
 // ---- what each tab holds
 int View(const director::Status& d) { return camera::Free() ? 1 : d.playing && d.use_path && !d.path->keys().empty() ? 2 : 0; }
+
+void Scrub(const Stage& stage, double seconds) {
+  const director::Status d = director::Get();
+  if (d.recording) return Say("Stop recording first. [@record]");
+  if (!d.frames) return Say("Record a line first. [@record]");
+  if (!d.playing && (!Run(stage, "play 1") || !Run(stage, "pause 1"))) return;
+  if (!d.paused && d.playing) Run(stage, "pause 1");
+  Run(stage, Format("seek %.6f", std::max(seconds, 0.0)));
+}
+
+// A key goes where the playhead is.
+void AddKey(const Stage& stage) {
+  const director::Status before = director::Get();
+  if (!before.frames || before.recording) return Say(before.recording ? "Stop recording first. [@record]" : "Record a line first. [@record]");
+  if (!before.playing) Scrub(stage, 0);
+  if (!Run(stage, "key set")) return;
+  const director::Status d = director::Get();
+  Pick(d.path->keys(), d.clock, 0.011);
+  Say(Format("Key %d of %zu is set, at ", g_key + 1, d.path->keys().size()) + Clock(d.clock) + ".");
+}
+void RemoveKey(const Stage& s, int index) {
+  if (!Run(s, Format("key del %d", index))) return;
+  g_key = -1;
+  Say(Format("Removed. Keys left: %zu.", director::Get().path->keys().size()));
+}
+int KeyAt(const director::Status& d) {
+  for (int i = 0; d.playing && i < static_cast<int>(d.path->keys().size()); ++i)
+    if (std::fabs(d.path->keys()[i].time - d.clock) < 0.011) return i;
+  return -1;
+}
+void JumpToKey(const Stage& s, bool on) {
+  const director::Status d = director::Get();
+  const auto& keys = d.path->keys();
+  if (!d.frames || keys.empty()) return Say(d.frames ? "There are no keys yet. [@key] adds one." : "Record a line first. [@record]");
+  const double now = d.playing ? d.clock : on ? -1 : 0;
+  int found = -1;
+  for (int i = 0; i < static_cast<int>(keys.size()); ++i)
+    if (on ? keys[i].time > now + 1e-3 && found < 0 : keys[i].time < now - 1e-3) found = i;
+  if (found < 0) return Say(on ? "This is after the last key." : "This is before the first key.");
+  Scrub(s, keys[found].time);
+  Pick(keys, keys[found].time);
+}
+void LookThroughPath(const Stage& s) {
+  const director::Status d = director::Get();
+  if (d.path->keys().empty()) return Say("There is no camera path yet. [@key] adds a key.");
+  if (d.recording) return Say("Stop recording first. [@record]");
+  if (!d.playing) Scrub(s, d.path->keys().front().time);
+  if (director::Get().playing && Run(s, "usepath 1")) Run(s, "view path");
+}
 
 void CameraList(const Stage& s, const director::Status& d) {
   Title("CAMERA");
   const char* const views[] = {"Game", "Free", "Path"};
   const int picked = Choice("View", views, 3, View(d));
-  if (picked == 0) Run(s, "free 0"), Run(s, "usepath 0");
-  if (picked == 1) Run(s, "free 1");
-  if (picked == 2) {
-    if (d.path->keys().empty()) Say("There is no camera path yet. Add keys first.");
-    else if (d.recording) Say("Stop recording first. [F11]");
-    else if (Run(s, "usepath 1") && (d.playing || Run(s, "play 1"))) Run(s, "free 0");
-  }
+  if (picked == 0) Run(s, "view path"), Run(s, "usepath 0");
+  if (picked == 1) Run(s, "view own");
+  if (picked == 2) LookThroughPath(s);
   camera::Shot shot = camera::Current();
   ImGui::BeginDisabled(!camera::Free());
   bool moved = Slider("Field of view", shot.fov, 5, 140, 60, Format("%.0f\xC2\xB0", shot.fov));
@@ -230,7 +141,7 @@ void CameraList(const Stage& s, const director::Status& d) {
   if (moved) camera::Place(shot);
   ImGui::EndDisabled();
   float speed = std::sqrt(s.fly_speed);  // finer at the slow end
-  if (Slider("Flying speed", speed, std::sqrt(0.5f), std::sqrt(40.f), std::sqrt(6.f), Format("%.1f m/s", s.fly_speed))) Run(s, Format("flyspeed %.3f", speed * speed));
+  if (Slider("Flying speed", speed, std::sqrt(0.1f), 10, std::sqrt(6.f), Format("%.1f m/s", s.fly_speed))) Run(s, Format("flyspeed %.3f", speed * speed));
 }
 
 void PathList(const Stage& s, const director::Status& d) {
@@ -239,14 +150,10 @@ void PathList(const Stage& s, const director::Status& d) {
   const char* const aims[] = {"As filmed", "At the skater"};
   if (const int p = Choice("Aim", aims, 2, rules.aim == Aim::LookAt); p >= 0) Run(s, p ? "path aim lookat" : "path aim free");
   if (rules.aim == Aim::LookAt) {
-    // One step to undo for a whole drag.
-    static float height = 1;
-    static bool dragging = false;
-    if (!dragging) height = rules.look_offset.y;
-    Slider("Look height", height, -1, 3, 1, Format("%.2f m", height));
-    const bool held = ImGui::IsMouseDown(0) && std::fabs(height - rules.look_offset.y) > 1e-4f;
-    if (!held && std::fabs(height - rules.look_offset.y) > 1e-4f) Run(s, Format("path look %.3f %.3f %.3f", rules.look_offset.x, height, rules.look_offset.z));
-    dragging = held;
+    static Drag height;
+    height.Follow(rules.look_offset.y);
+    Slider("Look height", height.value, -1, 3, 1, Format("%.2f m", height.value));
+    if (height.Done(rules.look_offset.y)) Run(s, Format("path look %.3f %.3f %.3f", rules.look_offset.x, height.value, rules.look_offset.z));
   }
   const char* const frames[] = {"The world", "The skater"};
   if (const int p = Choice("Moves with", frames, 2, rules.frame == Frame::Follow); p >= 0) Run(s, p ? "path frame follow" : "path frame world");
@@ -254,9 +161,10 @@ void PathList(const Stage& s, const director::Status& d) {
   const auto& keys = d.path->keys();
   if (g_key < 0) {
     Section(keys.empty() ? "NO KEYS YET" : Format("%zu KEYS", keys.size()).c_str());
-    Hint(!d.frames ? "Record a line with F11 first. Then film it: pick a moment on the timeline, fly to your shot and press K."
-         : keys.empty() ? "Pick a moment on the timeline, fly to your shot and press K. Two keys make a move."
-                        : "Click a star on the timeline to change that key. Drag it to change its time.");
+    const std::string how = "ick a moment on the timeline, fly to your shot and press " + Word("key") + ".";
+    Hint((!d.frames       ? "Record a line with " + Word("record") + " first. Then film it: p" + how
+          : keys.empty() ? "P" + how + " Two keys make a move."
+                         : std::string("Click a star on the timeline to change that key. Drag it to change its time.")).c_str());
     return;
   }
   const Key key = keys[g_key];
@@ -283,14 +191,95 @@ void PathList(const Stage& s, const director::Status& d) {
   const char* const eases[] = {"Smooth", "Straight", "Ease in", "Ease out", "Ease in and out", "Hold"};
   const char* const words[] = {"smooth", "linear", "in", "out", "inout", "hold"};
   if (const int p = Stepper("Easing", eases, 6, static_cast<int>(key.ease)); p >= 0) Run(s, Format("key ease %d %s", g_key, words[p]));
+  if (looks::Get().focus) {
+    const char* const whose[] = {"As the look", "Its own"};
+    if (const int p = Choice("Focus", whose, 2, key.focus > 0); p >= 0 && p != (key.focus > 0)) Run(s, Format("key focus %d %.3f", g_key, p ? looks::FocusNow() : 0.f));
+    if (key.focus > 0) {
+      static Drag focus;
+      static int focus_of = -1;
+      if (focus_of != g_key) focus.held = false, focus_of = g_key;
+      focus.Follow(key.focus);
+      LogSlider("Focus distance", focus.value, 0.3f, 200, key.focus, Metres(focus.value));
+      if (focus.Done(key.focus)) Run(s, Format("key focus %d %.3f", g_key, focus.value));
+    }
+  }
   if (Action("Go to this key")) Scrub(s, key.time);
+  if (Action("Fly on from this key") && (Scrub(s, key.time), director::Get().playing) && Run(s, "free 1")) Run(s, Format("key view %d", g_key));
   if (Action("Replace with this view")) Run(s, Format("key update %d", g_key));
   if (Action("Delete this key", kRust) && Run(s, Format("key del %d", g_key))) g_key = -1;
 }
 
+void LookList(const Stage& s) {
+  const Look look = looks::Get();
+  const auto set = [&](const char* name, float v) { Run(s, Format("look set %s %.4f", name, v)); };
+  // Most of it runs from -1 to 1, with nothing changed in the middle.
+  const auto amount = [&](const char* label, const char* name, float v, float low = -1) {
+    const float shown = std::round(v * 100);
+    if (Slider(label, v, low, 1, 0, Format(low < 0 && shown ? "%+.0f" : "%.0f", shown + 0.f))) set(name, low < 0 && std::fabs(v) < 0.015f ? 0 : v);
+  };
+  Title("LOOK");
+  if (Switch("Look", look.on, "On", "Off")) Run(s, Format("look on %d", !look.on));
+  if (!look.on) Hint("Off shows the game's own picture. Nothing you set is lost.");
+  ImGui::BeginDisabled(!look.on);
+  Section("FOCUS");
+  const char* const sharp[] = {"Everything", "Skater", "Distance"};
+  if (const int p = Choice("Sharp", sharp, 3, !look.focus ? 0 : look.on_skater ? 1 : 2); p >= 0) {
+    Run(s, p ? "look focus 1" : "look focus 0");
+    // Starts from what is sharp now.
+    if (p == 2 && look.focus && look.on_skater) set("distance", looks::FocusNow());
+    if (p) Run(s, p == 1 ? "look skater 1" : "look skater 0");
+  }
+  if (look.focus) {
+    if (float v = look.distance; !look.on_skater && LogSlider("Distance", v, 0.3f, 200, 5, Metres(v))) set("distance", v);
+    if (float v = look.aperture; LogSlider("Aperture", v, 0.2f, 22, 1.4f, Format(v < 10 ? "f/%.1f" : "f/%.0f", v))) set("aperture", v);
+    static ULONGLONG since = 0;
+    if (effects::DepthSeen() || !look.on) since = GetTickCount64();
+    if (GetTickCount64() > since + 1500) Hint("Focus needs anti-aliasing. Turn on 2x or 4x in the game's launcher.");
+  }
+  Section("COLOUR");
+  if (float v = look.exposure; Slider("Exposure", v, -4, 4, 0, Format(std::fabs(v) < 0.005f ? "0" : "%+.2f", v))) set("exposure", std::fabs(v) < 0.06f ? 0 : v);
+  amount("Contrast", "contrast", look.contrast);
+  amount("Saturation", "saturation", look.saturation);
+  amount("Temperature", "temperature", look.temperature);
+  amount("Tint", "tint", look.tint);
+  static int part = 0;
+  const char* const parts[] = {"All", "Red", "Green", "Blue"};
+  const char* const suffix[] = {"all", "red", "green", "blue"};
+  if (const int p = Choice("Balance", parts, 4, part); p >= 0) part = p;
+  const int at = (part + 3) % 4;
+  amount("Shadows", Format("lift.%s", suffix[part]).c_str(), look.lift[at]);
+  amount("Middle", Format("gamma.%s", suffix[part]).c_str(), look.gamma[at]);
+  amount("Highlights", Format("gain.%s", suffix[part]).c_str(), look.gain[at]);
+  {
+    std::vector<const char*> names{"None"};
+    int now = 0;
+    for (const std::string& n : g_luts) {
+      if (n == look.lut) now = static_cast<int>(names.size());
+      names.push_back(n.c_str());
+    }
+    if (const int p = Stepper("Colour table", names.data(), static_cast<int>(names.size()), now); p >= 0) {
+      if (names.size() == 1) Say("Put .cube files in Dolly's luts folder. FILES opens it.");
+      else Run(s, std::string("look lut ") + (p ? names[p] : "none"));
+    }
+    if (now) amount("Table strength", "lut.amount", look.lut_amount, 0);
+  }
+  Section("FILM");
+  amount("Glow", "bloom", look.bloom, 0);
+  amount("Vignette", "vignette", look.vignette, 0);
+  amount("Grain", "grain", look.grain, 0);
+  constexpr float shapes[] = {0, 4 / 3.f, 1.85f, 2, 2.39f, 2.76f};
+  const char* const shape_names[] = {"Whole screen", "4:3", "1.85", "2.00", "2.39", "2.76"};
+  int shape = 0;
+  for (int i = 1; i < 6; ++i)
+    if (std::fabs(look.bars - shapes[i]) < 0.01f) shape = i;
+  if (const int p = Stepper("Shape", shape_names, 6, shape); p >= 0) set("bars", shapes[p]);
+  ImGui::EndDisabled();
+  if (!(look == Look{}) && Action("Back to the game's own look", kRust)) Run(s, "look reset");
+}
+
 void GameList(const Stage& s) {
   Title("GAME");
-  if (Switch("Freeze", s.frozen, "On", "Off", "F6")) Run(s, Format("freeze %d", !s.frozen));
+  if (Switch("Freeze", s.frozen, "On", "Off", Caps("freeze").c_str())) Run(s, Format("freeze %d", !s.frozen));
   if (Switch("Game HUD", !s.hud, "Hidden", "Shown")) Run(s, Format("hud %d", !s.hud));
   float speed = s.speed * 100;
   if (Slider("Game speed", speed, 5, 200, 100, Format("%.0f%%", speed))) Run(s, Format("speed %.3f", speed / 100));
@@ -305,9 +294,44 @@ struct Shelf {
   int asked = -2;  // the row that waits for a second click, -1 for Save
   ULONGLONG asked_at = 0;
 };
-Shelf g_takes{"take", "takes", "TAKES", "take 1", {}}, g_paths{"path", "paths", "CAMERA PATHS", "path 1", {}};
+Shelf g_takes{"take", "takes", "TAKES", "take 1", {}}, g_paths{"path", "paths", "CAMERA PATHS", "path 1", {}}, g_looks{"look", "looks", "LOOKS", "look 1", {}};
+std::string g_kept_path, g_kept_look;  // as they are on disk
 double g_kept_length = -1;  // the take that is safe on disk
 std::size_t g_kept_frames = 0;
+
+bool Unsaved(const director::Status& d, const Shelf& f) {
+  if (&f == &g_takes) return d.frames && (d.frames != g_kept_frames || d.length != g_kept_length);
+  if (&f == &g_paths) return !d.path->keys().empty() && d.path->Save() != g_kept_path;
+  return !(looks::Get() == Look{}) && looks::Get().Save() != g_kept_look;
+}
+void Kept(const director::Status& d, const Shelf& f) {
+  if (&f == &g_takes) g_kept_frames = d.frames, g_kept_length = d.length;
+  else if (&f == &g_paths) g_kept_path = d.path->Save();
+  else g_kept_look = looks::Get().Save();
+}
+// Saves whatever is not safe yet. A take is always new, so it gets a new name; the others go back to the file they came from.
+void SaveAll(const Stage& s) {
+  const director::Status d = director::Get();
+  if (d.recording) return Say("Stop recording first. [@record]");
+  std::vector<std::string> saved;
+  for (Shelf* f : {&g_takes, &g_paths, &g_looks}) {
+    if (!Unsaved(d, *f)) continue;
+    f->names = director::Names(f->folder);
+    std::string name = f == &g_takes ? "" : f->open;
+    for (int i = 1; name.empty(); ++i)
+      if (const std::string next = std::string(f->word) + " " + std::to_string(i); std::none_of(f->names.begin(), f->names.end(), [&](const std::string& n) { return !_stricmp(n.c_str(), next.c_str()); })) name = next;
+    if (!Run(s, std::string(f->word) + " save " + name)) return;
+    std::snprintf(f->name, sizeof f->name, "%s", name.c_str());
+    f->open = name;
+    f->asked = -2;
+    Kept(d, *f);
+    g_refresh = true;
+    saved.push_back(name);
+  }
+  std::string all;
+  for (std::size_t i = 0; i < saved.size(); ++i) all += (i == 0 ? "Saved " : i + 1 == saved.size() ? " and " : ", ") + saved[i];
+  Say(!all.empty() ? all + "." : d.frames || !d.path->keys().empty() ? "Everything is saved already." : "There is nothing to save yet.");
+}
 
 void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_save) {
   ImGui::PushID(f.word);
@@ -315,7 +339,7 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
   // A double-click is one answer, not two.
   const bool sure = GetTickCount64() > f.asked_at + 600;
   const auto ask = [&](int row) { f.asked = row, f.asked_at = GetTickCount64(); };
-  const bool take = &f == &g_takes, unsaved = take && d.frames && (d.frames != g_kept_frames || d.length != g_kept_length);
+  const bool take = &f == &g_takes, unsaved = &f != &g_paths && Unsaved(d, f);  // a path can be had back with undo
   bool save = false;
   Section(f.title);
   {
@@ -326,6 +350,7 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
     const char* const does = f.asked == -1 ? "Replace it?" : "Save";
     const float wide = Width(size, does) + 2 * 17 * g, left = r.b.x - (kInset - 17) * g - wide;
     Field(r, from, left - 14 * g);
+    if (take && g_name_it) ImGui::SetKeyboardFocusHere(), g_name_it = false;
     if (ImGui::InputText("##name", f.name, sizeof f.name)) f.asked = -2;
     EndField(r, from, left - 14 * g, back);
     ImGui::BeginDisabled(!can_save);
@@ -347,7 +372,7 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
     } else if (f.asked = -2, Run(s, std::string(f.word) + " save " + start)) {
       Say(std::string("Saved ") + start + ".");
       f.open = start;
-      if (take) g_kept_frames = d.frames, g_kept_length = d.length;
+      Kept(d, f);
       g_refresh = true;
     }
   }
@@ -357,7 +382,7 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
     const bool now = !unsaved && !_stricmp(f.names[i].c_str(), f.open.c_str());
     const Row r = Strip("open", asked || now);
     r.list->PushClipRect(r.a, {r.b.x - (asked ? 0 : 92) * g, r.b.y}, true);
-    Label(r, asked ? "The take on screen is not saved. Open anyway?" : f.names[i].c_str(), asked || now ? kLight : kInk);
+    Label(r, asked ? take ? "The take on screen is not saved. Open anyway?" : "The look on screen is not saved. Open anyway?" : f.names[i].c_str(), asked || now ? kLight : kInk);
     r.list->PopClipRect();
     if (!asked) Write(r.list, r.b.x - kInset * g, r.middle, kText * g, now ? kLight : r.hovered ? kRed : IM_COL32(0, 34, 46, 120), now ? "Opened" : "Open", Align::Right);
     if (r.pressed) {
@@ -367,25 +392,31 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
       } else if (f.asked = -2, (!take || !d.playing || Run(s, "play 0")) && Run(s, std::string(f.word) + " load " + f.names[i])) {
         std::snprintf(f.name, sizeof f.name, "%s", f.names[i].c_str());
         f.open = f.names[i];
-        g_key = -1;
-        if (const director::Status opened = director::Get(); take) g_kept_frames = opened.frames, g_kept_length = opened.length;
+        if (&f != &g_looks) g_key = -1;
+        Kept(director::Get(), f);
       }
     }
     ImGui::PopID();
   }
   ImGui::PopID();
 }
+void Refresh() {
+  if (!std::exchange(g_refresh, false)) return;
+  g_luts = director::Names("luts"), g_takes.names = director::Names("takes"), g_paths.names = director::Names("paths"), g_looks.names = director::Names("looks");
+}
 void FilesList(const Stage& s, const director::Status& d) {
-  if (g_refresh) g_takes.names = director::Names("takes"), g_paths.names = director::Names("paths"), g_refresh = false;
   Title("FILES");
   ShelfList(s, d, g_takes, d.frames && !d.recording);
   ShelfList(s, director::Get(), g_paths, !d.path->keys().empty());
+  ShelfList(s, director::Get(), g_looks, true);
+  Section("FOLDER");
+  if (Action("Open Dolly's folder")) Run(s, "folder");
 }
 
 void List(const Stage& s, float top, float bottom) {
   const director::Status d = director::Get();
   if (g_out <= 0) return;
-  const float edge = 16 * g, foot = 34 * g, width = kListWidth * g;
+  const float edge = 16 * g, foot = 34 * g, width = (g_tab == kSettingsTab ? 620 : 480) * g;
   const float x = kMargin * g - edge - (1 - Ease(g_out)) * (width + 80 * g);
   ImGui::SetNextWindowPos({x, top + 10 * g});
   ImGui::SetNextWindowSizeConstraints({width + 130 * g, 0}, {width + 130 * g, bottom - top - 24 * g});
@@ -401,10 +432,13 @@ void List(const Stage& s, float top, float bottom) {
   ImGui::PushClipRect(at, {at.x + size.x, at.y + size.y}, false);
   ImGui::BeginChild("rows", {width, 0}, ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | (s.flying ? ImGuiWindowFlags_NoInputs : 0));
   ImGui::PushClipRect({at.x - 40 * g, at.y}, {at.x + size.x, at.y + size.y}, false);
+  Refresh();
   if (g_tab == kCameraTab) CameraList(s, d);
   if (g_tab == kPathTab) PathList(s, d);
+  if (g_tab == kLookTab) LookList(s);
   if (g_tab == kGameTab) GameList(s);
   if (g_tab == kFilesTab) FilesList(s, d);
+  if (g_tab == kSettingsTab) KeysList();
   ImGui::PopClipRect();
   ImGui::EndChild();
   ImGui::PopClipRect();
@@ -426,13 +460,13 @@ float Tabs(const Stage& s, const director::Status& d) {
   list->AddRectFilled({0, top}, {wide, top + line}, kRed);
   list->AddRectFilled({0, top + line}, {wide, top + line + height}, kNight);
   list->AddRectFilled({0, top + line + height}, {wide, top + 2 * line + height}, kRed);
-  const char* const names[kTabs] = {"CAMERA", "PATH", "GAME", "FILES"};
+  const char* const names[kTabs] = {"CAMERA", "PATH", "LOOK", "GAME", "FILES", "SETTINGS"};
   constexpr float pad = 31;
   float x = (kMargin + kInset - pad) * g;
   for (int i = 0; i < kTabs; ++i) {
     const float w = Width(size, names[i], 1.5f * g) + 2 * pad * g;
     ImGui::SetCursorScreenPos({x, top + line});
-    if (ImGui::InvisibleButton(names[i], {w, height})) g_tab = i, g_refresh = true;
+    if (ImGui::InvisibleButton(names[i], {w, height})) g_tab = i, g_refresh = true, StopListening();
     const bool over = ImGui::IsItemHovered(), chosen = i == g_tab && !s.flying;
     if (chosen) {
       Paint(list, art::kScribble, {x + w / 2 - 82 * g, middle - 52 * g}, {x + w / 2 + 82 * g, middle + 50 * g}, IM_COL32(214, 222, 240, 120));
@@ -441,7 +475,7 @@ float Tabs(const Stage& s, const director::Status& d) {
     Write(list, x + w / 2, middle, chosen ? 34 * g : size, chosen || over ? kLight : s.flying ? IM_COL32(140, 186, 240, 190) : kSkyBlue, names[i], Align::Middle, 1.5f * g);
     x += w + 4 * g;
   }
-  if (s.flying) Keys(list, x + 12 * g, middle, 20 * g, "TAB");
+  if (s.flying) if (const std::string caps = Caps("pointer"); !caps.empty()) Keys(list, x + 12 * g, middle, 20 * g, caps);
   // What the picture is, at the other end.
   const char* const views[] = {"GAME CAMERA", "FREE CAMERA", "CAMERA PATH"};
   std::string text = std::string(views[View(d)]) + Format("  %.0f\xC2\xB0", camera::Current().fov);
@@ -472,16 +506,16 @@ struct Tool {
   float end;
 };
 enum class Lamp { Off, On, Under };  // Under: a line below, for what stays on by itself
-Tool Button(ImDrawList* list, float x, float middle, float height, const char* key, const char* name, Lamp lamp = Lamp::Off) {
+Tool Button(ImDrawList* list, float x, float middle, float height, const std::string& key, const char* name, Lamp lamp = Lamp::Off) {
   const bool lit = lamp == Lamp::On;
   const std::string_view text(name, ImGui::FindRenderedTextEnd(name) - name);
-  const float size = 25 * g, pad = 18 * g, keys = key ? Keys(list, 0, 0, 18 * g, key, true) + 9 * g : 0, words = Width(size, text, g);
+  const float size = 25 * g, pad = 18 * g, keys = key.empty() ? 0 : Keys(list, 0, 0, 18 * g, key, true) + 9 * g, words = Width(size, text, g);
   const float w = keys + words + 2 * pad;
   ImGui::SetCursorScreenPos({x, middle - height / 2});
   const bool pressed = ImGui::InvisibleButton(name, {w, height}), over = ImGui::IsItemHovered();
   if (lit) PaintLong(list, art::kSwatch, {x, middle - height / 2 + g}, {x + w, middle + height / 2 - g}, kRed);
   if (lamp == Lamp::Under) list->AddRectFilled({x + pad, middle + 15 * g}, {x + w - pad, middle + 18 * g}, ImGui::GetColorU32(kLight));
-  if (key) Keys(list, x + pad, middle, 18 * g, key);
+  if (!key.empty()) Keys(list, x + pad, middle, 18 * g, key);
   Write(list, x + pad + keys, middle, size, lamp != Lamp::Off || over ? kLight : kSkyBlue, text, Align::Left, g);
   return {pressed, x + w};
 }
@@ -504,18 +538,21 @@ void Transport(const Stage& s, const director::Status& d, ImDrawList* list, floa
   g *= std::min(1.f, wide / std::max(need, 1.f));
   constexpr float pad = 18;  // of a button
   float x = (kMargin - pad) * g;
-  const auto button = [&](const char* key, const char* name, Lamp lamp = Lamp::Off) {
+  const auto button = [&](const std::string& key, const char* name, Lamp lamp = Lamp::Off) {
     const Tool t = Button(list, x, middle, height, key, name, lamp);
     x = t.end;
     return t.pressed;
   };
-  if (button("F11", d.recording ? "STOP##record" : "RECORD##record", d.recording ? Lamp::On : Lamp::Off)) Run(s, Format("rec %d", !d.recording));
+  if (button(Caps("record"), d.recording ? "STOP##record" : "RECORD##record", d.recording ? Lamp::On : Lamp::Off)) Do(s, "record");
   ImGui::BeginDisabled(!d.frames || d.recording);
-  if (button("F12", d.playing ? "STOP##play" : "PLAY##play", d.playing ? Lamp::On : Lamp::Off)) Run(s, Format("play %d", !d.playing));
+  if (button(Caps(s.flying ? "pause" : "play"), d.playing && !d.paused ? "PAUSE##play" : "PLAY##play", d.playing && !d.paused ? Lamp::On : Lamp::Off)) Do(s, "play");
   ImGui::BeginDisabled(!d.playing);
-  if (button("SPACE", d.paused ? "RESUME" : "PAUSE")) Run(s, Format("pause %d", !d.paused));
+  if (button(Caps("stop"), "STOP")) Do(s, "stop");
   ImGui::EndDisabled();
-  if (button(nullptr, "LOOP", d.loop ? Lamp::Under : Lamp::Off)) Run(s, Format("loop %d", !d.loop));
+  ImGui::BeginDisabled(d.path->keys().size() < 2);
+  if (button(Caps("cinematic"), "CINEMATIC")) Do(s, "cinematic");
+  ImGui::EndDisabled();
+  if (button("", "LOOP", d.loop ? Lamp::Under : Lamp::Off)) Run(s, Format("loop %d", !d.loop));
   x += 8 * g;
   {
     // Playback speed: drag sideways, double-click for normal.
@@ -549,12 +586,13 @@ void Transport(const Stage& s, const director::Status& d, ImDrawList* list, floa
   Digits(list, clock + w + 8 * g, middle + 1.5f * g, 25 * g, kSkyBlue, all);
 
   const char* const names[] = {"ADD KEY", "UNDO", "REDO"};
-  const char* const keys[] = {"K", "CTRL Z", "CTRL Y"};
+  const char* const does[] = {"key", "undo", "redo"};
   float right = wide - (kMargin - pad) * g;
   for (int i = 2; i >= 0; --i) {
-    right -= Keys(list, 0, 0, 18 * g, keys[i], true) + Width(25 * g, names[i], g) + 45 * g;
+    const std::string caps = Caps(does[i]);
+    right -= (caps.empty() ? 0 : Keys(list, 0, 0, 18 * g, caps, true) + 9 * g) + Width(25 * g, names[i], g) + 36 * g;
     ImGui::BeginDisabled(!d.frames || d.recording);
-    if (Button(list, right, middle, height, keys[i], names[i]).pressed) i == 0 ? AddKey(s) : static_cast<void>(Run(s, i == 1 ? "path undo" : "path redo"));
+    if (Button(list, right, middle, height, caps, names[i]).pressed) Do(s, does[i]);
     ImGui::EndDisabled();
   }
   need = (clock_end + 12 * g + wide - right) * whole / g;
@@ -661,12 +699,39 @@ float Bottom(const Stage& s) {
   list->AddRectFilled({0, y}, {screen.x, screen.y}, IM_COL32(0, 0, 0, 255));
 
   struct Prompt {
-    const char *keys, *does;
+    std::string keys;
+    const char* does;
   };
-  constexpr Prompt fly[] = {{"TAB", "MENU"}, {"MOUSE", "LOOK"}, {"W A S D", "MOVE"}, {"E/Q", "UP/DOWN"}, {"WHEEL", "ZOOM"}, {"Z/C", "ROLL"}, {"SHIFT", "FAST"}, {"CTRL", "SLOW"}, {"F2", "HIDE ALL"}, {"F8", "CLOSE"}};
-  constexpr Prompt point[] = {{"TAB", "FLY"}, {"RIGHT_MOUSE", "LOOK"}, {"</>", "STEP"}, {"F6", "FREEZE"}, {"F2", "HIDE ALL"}, {"F8", "CLOSE"}};
-  const Prompt* const prompts = s.flying ? fly : point;
-  const int count = s.flying ? static_cast<int>(std::size(fly)) : static_cast<int>(std::size(point));
+  std::vector<Prompt> prompts;
+  // What belongs together shares a place: "Z/C ROLL".
+  const auto prompt = [&](const char* one, const char* other, const char* does) {
+    const std::string a = Caps(one), b = other ? Caps(other) : "";
+    if (!a.empty() || !b.empty()) prompts.push_back({a + (a.empty() || b.empty() ? "" : "/") + b, does});
+  };
+  if (s.flying) {
+    prompt("pointer", nullptr, "MENU");
+    prompts.push_back({"MOUSE", "LOOK"});
+    const std::string move[] = {Caps("fly-forward"), Caps("fly-left"), Caps("fly-back"), Caps("fly-right")};
+    if (std::none_of(std::begin(move), std::end(move), [](const std::string& m) { return m.empty(); })) prompts.push_back({move[0] + ' ' + move[1] + ' ' + move[2] + ' ' + move[3], "MOVE"});
+    prompt("fly-up", "fly-down", "UP/DOWN");
+    prompt("fly-fast", "fly-slow", "FAST/SLOW");
+    prompt("speed-down", "speed-up", "SPEED");
+    prompts.push_back({"WHEEL", "ZOOM"});
+    prompt("roll-left", "roll-right", "ROLL");
+    prompt("level", nullptr, "LEVEL");
+    prompt("key", nullptr, "ADD KEY");
+  } else {
+    prompt("pointer", nullptr, "FLY");
+    prompts.push_back({"RIGHT_MOUSE", "LOOK"});
+    prompt("step-back", "step-forward", "STEP");
+    prompt("prev-key", "next-key", "KEYS");
+    prompt("camera-view", nullptr, "PATH VIEW");
+    prompt("save-film", nullptr, "SAVE");
+    prompt("palette", nullptr, "SEARCH");
+  }
+  prompt("hide", nullptr, "HIDE");
+  prompt("free-camera", nullptr, "CLOSE");
+  const int count = static_cast<int>(prompts.size());
   float size = 25 * g, space = 34 * g, total = 0;
   const auto measure = [&] {
     total = -space;
@@ -702,8 +767,10 @@ void Signs(const Stage& s, float bottom) {
       const bool key = text[i] == '[';
       const std::size_t end = std::min(text.find(key ? ']' : '[', i), text.size());
       const std::string part = text.substr(i + key, end - i - key);
-      if (key) x += Keys(list, x, y, size * 0.8f, part, measure);
-      else x += measure ? Width(size, part) : Write(list, x, y, size, kLight, part);
+      if (key) {
+        const std::string caps = part[0] == '@' ? Caps(part.substr(1)) : part;
+        if (!caps.empty()) x += Keys(list, x, y, size * 0.8f, caps, measure);
+      } else x += measure ? Width(size, part) : Write(list, x, y, size, kLight, part);
       i = end + key;
     }
     return x - start;
@@ -718,7 +785,7 @@ void Signs(const Stage& s, float bottom) {
     const float x = (kMargin - 22) * g, y = 60 * g, w = Width(size, "REC 0:00.00") + 44 * g;
     PaintLong(list, art::kSwatch, {x, y - 25 * g}, {x + w, y + 25 * g}, kRed);
     Digits(list, x + 22 * g, y, size, kLight, text);
-    line(x + w + 12 * g, y, "[F11]", false);
+    line(x + w + 12 * g, y, "[@record]", false);
   }
 }
 }  // namespace
@@ -749,28 +816,84 @@ bool HasSigns() {
   return d.recording || GetTickCount64() < g_said_until;
 }
 
-void Scrub(const Stage& stage, double seconds) {
+void Do(const Stage& s, std::string_view id, bool repeat) {
   const director::Status d = director::Get();
-  if (d.recording) return Say("Stop recording first. [F11]");
-  if (!d.frames) return Say("Record a line first. [F11]");
-  if (!d.playing && (!Run(stage, "play 1") || !Run(stage, "pause 1"))) return;
-  if (!d.paused && d.playing) Run(stage, "pause 1");
-  Run(stage, Format("seek %.6f", std::max(seconds, 0.0)));
-}
-
-void AddKey(const Stage& stage) {
-  const director::Status before = director::Get();
-  if (!before.frames) return Say("Record a line first. [F11]");
-  if (!before.playing) return Say("Click the timeline first. A key goes where the playhead is.");
-  if (!Run(stage, "key set")) return;
-  const director::Status d = director::Get();
-  Pick(d.path->keys(), d.clock, 0.011);
-  Say(Format("Key %d of %zu is set.", g_key + 1, d.path->keys().size()));
+  const auto is = [&](auto... names) { return ((id == names) || ...); };
+  if (repeat && !is("step-back", "step-forward", "prev-key", "next-key", "speed-up", "speed-down")) return;
+  // For what is done with the pointer.
+  const auto show = [&](int tab) {
+    if (!s.open) Run(s, "menu 1");
+    Run(s, "fly 0");
+    g_tab = tab;
+    g_refresh = true;
+    g_fly_after = false;
+  };
+  if (is("free-camera")) Run(s, s.open ? "menu 0" : "menu 1");
+  else if (is("record")) Run(s, d.recording ? "rec 0" : "rec 1");
+  else if (is("cinematic")) d.frames || d.path->keys().size() < 2 ? static_cast<void>(Run(s, "cinematic")) : Say("Open or record a take first. [@record]");
+  else if (is("stop")) {
+    if (d.recording || d.playing) Run(s, d.recording ? "rec 0" : d.cinematic ? "cinematic" : "play 0");
+  } else if (is("pause", "play")) {
+    if (d.recording) Say("Stop recording first. [@record]");
+    else Run(s, !d.playing ? "play 1" : d.paused ? "pause 0" : "pause 1");
+  } else if (is("freeze")) Run(s, s.frozen ? "freeze 0" : "freeze 1");
+  else if (is("pointer")) Run(s, s.flying ? "fly 0" : "fly 1");
+  else if (is("hide")) Run(s, "hide");
+  else if (is("level")) Run(s, "level");
+  else if (is("speed-up", "speed-down")) {
+    if (Run(s, Format("flyspeed %.4f", std::clamp(is("speed-up") ? s.fly_speed * 1.25f : s.fly_speed / 1.25f, 0.1f, 100.f))) && !s.clean)
+      Say(Format("Flying speed: %.1f m/s", std::clamp(is("speed-up") ? s.fly_speed * 1.25f : s.fly_speed / 1.25f, 0.1f, 100.f)));
+  } else if (is("time-slower", "time-faster")) {
+    constexpr float steps[] = {0.05f, 0.1f, 0.25f, 0.5f, 0.75f, 1, 1.25f, 1.5f, 2};
+    float next = s.speed;
+    if (is("time-faster")) {
+      for (int i = 8; i >= 0; --i) if (steps[i] > s.speed + 0.004f) next = steps[i];
+    } else for (const float v : steps) if (v < s.speed - 0.004f) next = v;
+    if (Run(s, Format("speed %.3f", next)) && !s.clean) Say(Format("Game speed: %.0f%%", next * 100));
+  } else if (is("key", "place-key")) AddKey(s);
+  else if (is("remove-key")) {
+    const auto& keys = d.path->keys();
+    if (keys.empty()) return Say("There are no keys to remove.");
+    // The next key goes where this one was.
+    const double at = keys.back().time;
+    RemoveKey(s, static_cast<int>(keys.size()) - 1);
+    if (d.playing) Scrub(s, at);
+  } else if (is("unkey")) {
+    const int here = KeyAt(d), chosen = here >= 0 ? here : s.open && !s.flying && g_tab == kPathTab ? g_key : -1;
+    if (chosen < 0) Say("There is no key here. [@prev-key] [@next-key] jump to one.");
+    else RemoveKey(s, chosen);
+  } else if (is("prev-key", "next-key")) JumpToKey(s, is("next-key"));
+  else if (is("step-back", "step-forward")) Scrub(s, d.clock + (is("step-back") ? -1 : 1) / 60.0);
+  else if (is("to-start", "to-end")) Scrub(s, is("to-start") ? 0 : d.length);
+  else if (is("camera-view")) View(d) == 2 ? static_cast<void>(Run(s, "view own")) : LookThroughPath(s);
+  else if (is("undo", "redo")) Run(s, is("undo") ? "path undo" : "path redo");
+  else if (is("save-film")) SaveAll(s);
+  else if (is("save-film-as")) show(kFilesTab), g_name_it = true;
+  else if (is("open-film")) show(kFilesTab);
+  else if (is("settings")) show(kSettingsTab);
+  else if (is("palette")) {
+    if (PaletteOpen()) return ClosePalette();
+    const bool flew = s.flying || !s.open;
+    show(g_tab);
+    g_fly_after = flew;
+    OpenPalette();
+  } else if (is("full-screen")) Run(s, "fullscreen");
+  else if (is("loop")) Run(s, d.loop ? "loop 0" : "loop 1");
+  else if (is("hud")) Run(s, s.hud ? "hud 0" : "hud 1");
+  else if (is("clear-path")) Run(s, "path clear");
+  else if (is("tab-camera")) show(kCameraTab);
+  else if (is("tab-path")) show(kPathTab);
+  else if (is("tab-look")) show(kLookTab);
+  else if (is("tab-game")) show(kGameTab);
+  else if (is("look")) Run(s, looks::Get().on ? "look on 0" : "look on 1");
 }
 
 void Closed() {
   g_fresh = true;
   g_said_until = 0;
+  g_fly_after = false;
+  StopListening();
+  ClosePalette();
 }
 
 void Draw(const Stage& stage, float scale) {
@@ -786,12 +909,15 @@ void Draw(const Stage& stage, float scale) {
   const float step = ImGui::GetIO().DeltaTime / 0.22f;
   g_up = stage.open ? std::min(1.f, g_up + step) : 0;
   g_out = stage.open ? std::clamp(g_out + (stage.flying ? -step : step), 0.f, 1.f) : 0;
-  if (stage.flying || stage.looking) ImGui::SetWindowFocus(nullptr);  // a name being typed must not hold on to the keys
+  if (stage.flying || stage.looking) StopListening(), ImGui::SetWindowFocus(nullptr);  // a name being typed must not hold on to the keys
   float bottom = Screen().y - 60 * g;
   if (stage.open) {
     const float top = Tabs(stage, director::Get()), whole = 224 * g;
     List(stage, top, Screen().y - whole);  // before the band, so a typed time belongs to the key it was typed for
     bottom = Bottom(stage);
+    const bool searching = PaletteOpen();
+    Palette(stage);
+    if (searching && !PaletteOpen() && std::exchange(g_fly_after, false)) Run(stage, "fly 1");
   }
   Signs(stage, bottom);
 }

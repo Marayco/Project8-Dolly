@@ -2,6 +2,8 @@
 #include <cstring>
 
 #include "core/inflate.h"
+#include "core/keymap.h"
+#include "core/look.h"
 #include "core/path.h"
 #include "core/take.h"
 
@@ -38,8 +40,106 @@ static void TestInflate() {
   CHECK(!Inflate(own, out, 299));
 }
 
+static void TestKeys() {
+  Keymap m;
+  const auto id = [&](Chord c, bool flying) {
+    const KeyBinding* b = m.Press(c, flying);
+    return std::string(b ? b->id : "");
+  };
+  // No press means two things.
+  for (const KeyBinding& a : m.bindings())
+    for (const KeyBinding& b : m.bindings())
+      for (const Chord& x : a.chords)
+        for (const Chord& y : b.chords)
+          if (&a != &b && x.key && x == y) CHECK(a.scope != b.scope && a.scope != KeyScope::Everywhere && b.scope != KeyScope::Everywhere);
+  // Every key can be written down and read again.
+  for (int key = 1; key < 256; ++key)
+    for (int with = 0; with < 8; ++with) {
+      if (key >= 0x10 && key <= 0x12) continue;
+      if (key >= 0xA0 && key <= 0xA5) continue;
+      const Chord c{key, (with & 1) != 0, (with & 2) != 0, (with & 4) != 0};
+      Chord back;
+      CHECK(ParseChord(ChordText(c), back) && back == c);
+    }
+  Chord c;
+  CHECK(ParseChord("ctrl++", c) && c == Chord{0xBB, true} && ChordText(c) == "Ctrl++");
+  CHECK(ParseChord("", c) && !c.key && !ParseChord("Ctrl+", c) && !ParseChord("Hyper", c));
+  CHECK(ChordText({0xA0, false, true}) == "Shift");
+
+  CHECK(id({0x77}, true) == "free-camera" && id({0x71}, false) == "free-camera");
+  CHECK(id({0x72}, true) == "cinematic" && id({0x73}, true) == "stop" && id({0x75}, false) == "record" && id({'N'}, true) == "pause");
+  CHECK(id({' '}, false) == "play" && id({' '}, true).empty());                      // up while flying
+  CHECK(id({'S', true}, false) == "save-film" && id({'S', true}, true).empty());     // back and down while flying
+  CHECK(id({'K', true}, true) == "palette" && id({'K'}, true) == "key" && id({'K', false, true}, true) == "key");
+  CHECK(id({4}, true) == "place-key" && id({4}, false) == "place-key" && id({4, false, true}, true) == "place-key");
+  CHECK(id({0x25}, true) == "time-slower" && id({0x25}, false) == "step-back");
+  CHECK(id({0xBB, false, true}, false) == "speed-up" && id({0x6D}, true) == "speed-down");
+  CHECK(id({'R', true}, false).empty() && id({'R'}, false) == "level" && id({'V'}, true) == "camera-view");
+  bool down[256] = {};
+  down['Q'] = true;
+  CHECK(m.Held("fly-down", down) && !m.Held("fly-up", down));
+
+  std::string taken;
+  CHECK(m.Set("freeze", 0, {'H'}, &taken) && taken == "hide" && !m.Find("hide")->chords[0].key);
+  CHECK(!m.Set("freeze", 0, {0x1B}) && !m.Set("freeze", 0, {0x70}) && !m.Set("freeze", 0, {0x10}) && m.Set("fly-fast", 1, {0x11}));
+  CHECK(!m.Find("fly-down")->chords[0].key);
+  // Dolly always keeps a key that opens it.
+  CHECK(m.Clear("free-camera", 1) && !m.Clear("free-camera", 0) && !m.Set("record", 0, {0x77}) && m.Set("free-camera", 1, {0x77}));
+  CHECK(!m.Find("free-camera")->chords[0].key && m.Find("free-camera")->chords[1].key == 0x77);
+  Keymap other;
+  other.Load(m.Save());
+  CHECK(other.Save() == m.Save() && other.IsDefault("undo"));
+  m.ResetAll();
+  CHECK(m.Save().empty());
+  // Two that swapped stay swapped.
+  CHECK(m.Set("undo", 0, {'Y', true}) && m.Set("redo", 0, {'Z', true}));
+  other.Load(m.Save());
+  CHECK(other.Find("undo")->chords[0].key == 'Y' && other.Find("redo")->chords[0].key == 'Z');
+  other.Reset("undo");
+  CHECK(other.IsDefault("undo") && !other.Find("redo")->chords[0].key);
+  other.Load("free-camera\t\t\nnonsense\nundo\tQQ\t\n");
+  CHECK(other.IsDefault("free-camera") && other.IsDefault("undo"));
+  CHECK(FieldKeeps({'S'}) && FieldKeeps({'Z', true}) && !FieldKeeps({'S', true}) && !FieldKeeps({0x77}) && !FieldKeeps({4}));
+}
+
+static void TestLook() {
+  std::string problem;
+  Look a, b;
+  CHECK(!a.Grades() && a.Save() == Look{}.Save());
+  for (const LookField& f : LookFields()) CHECK(Find(a, f.name) && *Find(a, f.name) == f.usual && f.low <= f.usual && f.usual <= f.high);
+  CHECK(!Find(a, "no such thing"));
+  a.focus = true, a.aperture = 2;
+  CHECK(!a.Grades());  // focus is not colour
+  a.lift[3] = 0.25f, a.gain[0] = -0.5f, a.bars = 2.39f, a.lut = "a warm one", a.on_skater = false;
+  CHECK(a.Grades() && b.Load(a.Save(), problem) && b == a);
+  const Look kept = b;
+  CHECK(!b.Load("hello", problem) && !problem.empty() && b == kept);
+  CHECK(!b.Load("project8-dolly-look 1\nexposure much\n", problem) && !b.Load("project8-dolly-look 1\nshine 1\n", problem) && b == kept);
+  CHECK(b.Load("project8-dolly-look 1\nexposure 99\n", problem) && b.exposure == 4);
+
+  const std::string two = "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+  Lut l;
+  CHECK(l.Load("# made by hand\r\nTITLE \"x\"\r\nLUT_3D_SIZE 2\r\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n\n" + two, problem) && l.size == 2 && l.values.size() == 24 && l.values[3] == 1 && l.values[4] == 0);
+  CHECK(!l.Load("LUT_3D_SIZE 2\n0 0 0\n", problem) && l.size == 2);
+  CHECK(!l.Load("LUT_3D_SIZE 2\n" + two + "0 0 0\n", problem) && !l.Load("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n", problem) && !l.Load("LUT_3D_SIZE 500\n", problem) && !l.Load(two, problem) && !l.Load("", problem));
+  CHECK(!l.Load("LUT_3D_SIZE 2\nDOMAIN_MAX 4 4 4\n" + two, problem) && l.values.size() == 24);
+
+  // The focus of a key, and files from before there was one.
+  Path p;
+  Key k;
+  k.focus = 3, p.Set(k);
+  k.time = 2, k.focus = 0, p.Set(k);
+  Sample s;
+  CHECK(p.Evaluate(1, {}, s) && s.focus == 3 && s.focus_next == 0 && Near(s.focus_share, 0.5f));
+  Path q;
+  CHECK(q.Load(p.Save(), problem) && q.keys()[0].focus == 3 && q.keys()[1].focus == 0 && q.Save() == p.Save());
+  CHECK(q.Load("project8-dolly-path 1\nkey 0 0 0 0 0 0 0 60 smooth\n", problem) && q.keys()[0].focus == 0);
+}
+
 int main() {
+  TestLook();
   TestInflate();
+  TestKeys();
   // Angles and bases agree, stay orthonormal and right-handed.
   for (float y = -3; y <= 3; y += 0.5f)
     for (float p = -1.4f; p <= 1.4f; p += 0.35f)

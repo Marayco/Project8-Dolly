@@ -13,7 +13,9 @@ struct Shot {
 void SetFree(bool on);  // starts from the view on screen
 bool Free();
 Shot Current();         // the view last drawn, whoever chose it
+void Planes(float& near_plane, float& far_plane);  // of the title's depth, metres
 void Place(const Shot& shot);
+void Level();  // turns the horizon straight
 struct Flight {
   Vec3 move;                       // right, up and forward, -1 to 1
   float look_x = 0, look_y = 0;    // mouse counts, right and down

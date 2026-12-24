@@ -200,6 +200,7 @@ float Keys(ImDrawList* list, float x, float y, float size, std::string_view keys
     const std::size_t end = std::min(keys.find_first_of(" /"), keys.size());
     std::string key(keys.substr(0, end));
     std::replace(key.begin(), key.end(), '_', ' ');
+    std::replace(key.begin(), key.end(), '\x02', '/');
     const bool arrow = key == "<" || key == ">";
     const float width = arrow ? height : std::max(height, std::round(Width(little, key) + size * 0.56f));
     if (!measure) {

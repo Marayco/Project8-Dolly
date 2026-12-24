@@ -18,12 +18,15 @@
 #include "kinhook/kinhook.hpp"
 #include "plugin/camera.h"
 #include "plugin/director.h"
+#include "plugin/effects.h"
 #include "plugin/guest.h"
 #include "plugin/input.h"
+#include "plugin/looks.h"
 #include "plugin/overlay.h"
 #include "plugin/pipe.h"
 #include "plugin/window.h"
 #include "ui/art.h"
+#include "ui/keys.h"
 #include "ui/menu.h"
 
 namespace {
@@ -34,6 +37,7 @@ namespace overlay = dolly::overlay;
 namespace ui = dolly::ui;
 namespace window = dolly::window;
 namespace director = dolly::director;
+namespace looks = dolly::looks;
 
 constexpr std::uint32_t kDrawFrame = 0x822FA7F8;  // particles, world, then the 2D layer
 constexpr std::uint32_t kDrawHud = 0x822FFAB8;
@@ -49,6 +53,15 @@ void Log(const char* format, ...) {
   va_end(args);
   std::fputc('\n', g_log);
   std::fflush(g_log);
+}
+
+std::string Format(const char* format, ...) {
+  char text[1024];
+  va_list args;
+  va_start(args, format);
+  std::vsnprintf(text, sizeof text, format, args);
+  va_end(args);
+  return text;
 }
 
 // ---- work handed from the command pipe to the title's thread
@@ -97,9 +110,14 @@ bool g_hide_hud = false, g_frozen = false;
 float g_speed = 1, g_fly_speed = 6;
 bool g_menu = false;
 bool g_flying = false;   // with the menu up, the mouse turns the camera instead of moving the pointer
-bool g_clean = false;    // F2: nothing is drawn on the picture
-bool g_undoing = false;  // Z went down with Ctrl, so it does not roll the camera
+bool g_clean = false;    // nothing is drawn on the picture
 bool g_turning = false;  // the right mouse button is held in the picture
+camera::Shot g_own;      // where the free camera was left when the picture went to the path
+bool g_has_own = false;
+struct Before {          // what the cinematic interrupted
+  bool on = false, menu = false, flying = false, clean = false, free = false, playing = false;
+  camera::Shot shot;
+} g_before;
 LARGE_INTEGER g_last_time{}, g_frequency{};
 std::uint64_t g_frames = 0;
 #ifdef DOLLY_DEV
@@ -115,20 +133,53 @@ void SetFree(PPCContext& ctx, bool on) {
   }
 }
 
+std::string Execute(PPCContext& ctx, const std::string& line);
 void Hide() {
   g_menu = g_flying = g_turning = false;
   ui::Closed();
 }
-// F8 opens straight into the free camera, and closing it gives the title its own camera back.
-std::string Execute(PPCContext& ctx, const std::string& line);
+// Opening goes straight into the free camera, and closing gives the title its own camera back.
 void SetMenu(PPCContext& ctx, bool on) {
   if (!on && g_menu) Hide();
   if (!on && director::Get().playing) Execute(ctx, "play 0");
   g_menu = g_flying = on;
-  g_clean = g_turning = false;
+  g_clean = g_turning = g_has_own = false;
   SetFree(ctx, on);
 }
+void SetHidden(PPCContext& ctx, bool on) {
+  if (on == g_clean || (!on && !camera::Free() && !director::Get().playing)) return;
+  if (on) Hide();
+  else g_menu = true, g_flying = camera::Free();
+  g_clean = on;
+  if (on && !camera::Free() && !director::Get().playing) SetFree(ctx, true);
+}
+// The free camera is found again where it was left.
+void SetView(PPCContext& ctx, bool own) {
+  if (own == camera::Free()) return;
+  if (!own) g_own = camera::Current(), g_has_own = true, camera::SetFree(false);
+  else if (SetFree(ctx, true); g_has_own) camera::Place(g_own);
+}
 
+std::string StartCinematic(PPCContext& ctx) {
+  const Before before{true, g_menu, g_flying, g_clean, camera::Free(), director::Get().playing, camera::Current()};
+  std::string reply;
+  director::Command(ctx, "cinematic", reply);
+  if (!director::Get().cinematic) return reply;
+  g_before = before;
+  if (g_menu) Hide();
+  camera::SetFree(false);
+  g_clean = true;
+  return reply;
+}
+// Everything as it was, with the take waiting where the cinematic got to. From plain skating there is nothing to wait for.
+void EndCinematic(PPCContext& ctx) {
+  g_before.on = false;
+  if (!g_before.menu && !g_before.free && !g_before.playing) Execute(ctx, "play 0");
+  g_menu = g_before.menu;
+  g_flying = g_before.flying;
+  g_clean = g_before.clean;
+  if (g_before.free) SetFree(ctx, true), camera::Place(g_before.shot);
+}
 
 ui::Stage StageNow(PPCContext& ctx) {
   ui::Stage s;
@@ -144,69 +195,65 @@ ui::Stage StageNow(PPCContext& ctx) {
   return s;
 }
 
+// Which keys work with Dolly closed.
+void TellHotkeys() {
+  static unsigned known = 0;
+  if (known == ui::Map().revision()) return;
+  known = ui::Map().revision();
+  std::uint8_t keys[256] = {};
+  for (const dolly::KeyBinding& b : ui::Map().bindings())
+    for (const dolly::Chord& c : b.chords)
+      if (b.always && c.key) keys[c.key & 255] |= static_cast<std::uint8_t>(1 << ((c.ctrl ? 1 : 0) + (c.shift ? 2 : 0) + (c.alt ? 4 : 0)));
+  window::SetHotkeys(keys);
+}
+
 // The keyboard and mouse, once a frame. The controller stays with the skater.
 void Controls(PPCContext& ctx, const window::Input& in, const overlay::Focus& focus, float seconds) {
-  const ui::Stage stage = StageNow(ctx);
-  const bool working = g_menu || g_clean || camera::Free();
-  const bool ctrl = in.held[VK_CONTROL], shift = in.held[VK_SHIFT];
   camera::Flight fly;
+  const auto flying = [] { return camera::Free() && (!g_menu || g_flying || g_turning); };
   for (const window::Event& e : in.events) {
+    const bool working = g_menu || g_clean || camera::Free() || director::Get().playing;
     if (e.type == window::Event::kButton && e.code == 1) {
       g_turning = e.down && g_menu && !g_flying && !focus.mouse;
       if (g_turning && !camera::Free()) SetFree(ctx, true);
     }
     // A click means they want the pointer.
-    if (e.type == window::Event::kButton && e.code == 0 && e.down && stage.flying) g_flying = false;
-    if (e.type == window::Event::kBlur) g_turning = g_undoing = false;
-    if (e.type == window::Event::kKey && e.code == 'Z' && !e.repeat) g_undoing = e.down && ctrl;
+    if (e.type == window::Event::kButton && e.code == 0 && e.down && g_menu && camera::Free()) g_flying = false;
+    if (e.type == window::Event::kBlur) g_turning = false;
     if (e.type == window::Event::kWheel && !focus.mouse) fly.zoom += e.y;
-    if (e.type != window::Event::kKey || !e.down) continue;
-    const director::Status d = director::Get();
-    if (working && !focus.typing) {
-      if (e.code == VK_LEFT) ui::Scrub(stage, d.clock - (shift ? 1.0 : 1 / 60.0));
-      if (e.code == VK_RIGHT) ui::Scrub(stage, d.clock + (shift ? 1.0 : 1 / 60.0));
+    const bool button = e.type == window::Event::kButton && e.code >= 2;
+    if ((e.type != window::Event::kKey && !button) || !e.down) continue;
+    const dolly::Chord pressed{static_cast<int>(button ? e.code + VK_MBUTTON - 2 : e.code), e.ctrl, e.shift, e.alt};
+    if (ui::Listening()) {
+      if (!e.repeat) ui::Hear(pressed);
+      continue;
     }
-    if (e.repeat) continue;
-    switch (e.code) {
-      case VK_F2:  // the free camera with nothing on the picture
-        if (g_menu) Hide(), g_clean = true;
-        else SetFree(ctx, g_clean = !camera::Free());
-        if (!g_clean && d.playing && d.paused) Execute(ctx, "play 0");  // or the skater would stay stuck in the take
-        break;
-      case VK_F6: Execute(ctx, g_frozen ? "freeze 0" : "freeze 1"); break;
-      case VK_F8: SetMenu(ctx, !g_menu); break;
-      case VK_F11: ui::Run(stage, d.recording ? "rec 0" : "rec 1"); break;
-      case VK_F12: ui::Run(stage, d.playing ? "play 0" : "play 1"); break;
+    if (focus.typing && (pressed.key == VK_ESCAPE || dolly::FieldKeeps(pressed))) continue;
+    if (button && focus.mouse) continue;
+    if (e.code == VK_ESCAPE && !e.repeat && working) {
+      if (director::Get().cinematic) Execute(ctx, "cinematic");
+      else if (g_menu) SetMenu(ctx, false);
+      else if (g_clean) SetHidden(ctx, false);
+      else if (director::Get().playing) Execute(ctx, "play 0");
+      continue;
     }
-    if (!working || focus.typing) continue;
-    switch (e.code) {
-      case VK_ESCAPE: if (g_menu) SetMenu(ctx, false); break;
-      case VK_TAB:
-        if (!g_menu) break;
-        g_flying = !stage.flying;
-        if (g_flying) SetFree(ctx, true);
-        else if (window::PointerLocked()) ui::Say("The game holds the mouse. Turn off mouse control in its launcher to use the menu.");
-        break;
-      case VK_SPACE: if (d.playing) Execute(ctx, d.paused ? "pause 0" : "pause 1"); break;
-      case VK_HOME: ui::Scrub(stage, 0); break;
-      case VK_END: ui::Scrub(stage, d.length); break;
-      case 'K': ui::AddKey(stage); break;
-      case 'Z': if (ctrl) ui::Run(stage, shift ? "path redo" : "path undo"); break;
-      case 'Y': if (ctrl) ui::Run(stage, "path redo"); break;
-    }
+    if (const dolly::KeyBinding* b = ui::Map().Press(pressed, flying()); b && (working || b->always)) ui::Do(StageNow(ctx), b->id, e.repeat);
   }
+  if (g_before.on && !director::Get().cinematic) EndCinematic(ctx);
   if (!g_menu) g_turning = false;
   if (g_clean && !camera::Free() && !director::Get().playing) g_clean = false;  // back to plain skating
-  if (!focus.typing) {
-    const auto axis = [&](int plus, int minus) { return (in.held[plus] ? 1.f : 0.f) - (in.held[minus] ? 1.f : 0.f); };
-    fly.move = {axis('D', 'A'), axis('E', 'Q'), axis('W', 'S')};
-    if (!ctrl && !g_undoing) fly.roll = axis('C', 'Z');
+  if (flying() && !focus.typing) {
+    const dolly::Keymap& keys = ui::Map();
+    const auto axis = [&](const char* plus, const char* minus) { return (keys.Held(plus, in.held) ? 1.f : 0.f) - (keys.Held(minus, in.held) ? 1.f : 0.f); };
+    fly.move = {axis("fly-right", "fly-left"), axis("fly-up", "fly-down"), axis("fly-forward", "fly-back")};
+    fly.roll = axis("roll-right", "roll-left");
+    fly.speed = g_fly_speed * (keys.Held("fly-fast", in.held) ? 4.f : 1.f) * (keys.Held("fly-slow", in.held) ? 0.25f : 1.f);
   }
   fly.look_x = in.look_x;
   fly.look_y = in.look_y;
-  fly.speed = g_fly_speed * (shift ? 4.f : 1.f) * (ctrl ? 0.2f : 1.f);
   camera::Fly(fly, seconds);
-  window::Set({g_menu, camera::Free() && (!g_menu || g_flying || g_turning), g_menu || g_clean || camera::Free()});
+  TellHotkeys();
+  window::Set({g_menu, flying(), g_menu || g_clean || camera::Free() || director::Get().playing});
 }
 
 void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
@@ -226,6 +273,8 @@ void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
   guest::ReadFloat(kFrameSeconds, game_seconds);
   const bool world = camera::Observe(title);
   if (world) director::BeforeDraw(ctx, title, game_seconds, seconds);
+  static double clock = 0;
+  looks::Frame(ctx, director::Get().playing ? director::Get().clock : clock += seconds);
 #ifdef DOLLY_DEV
   g_drawing = true;
 #endif
@@ -238,15 +287,6 @@ void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
 
 void DrawHud(PPCContext& ctx, std::uint8_t* base) {
   if (!g_hide_hud) g_hud_hook.Original<guest::Func>()(ctx, base);
-}
-
-std::string Format(const char* format, ...) {
-  char text[1024];
-  va_list args;
-  va_start(args, format);
-  std::vsnprintf(text, sizeof text, format, args);
-  va_end(args);
-  return text;
 }
 
 std::string Describe(PPCContext&) {
@@ -301,12 +341,53 @@ std::string Execute(PPCContext& ctx, const std::string& line) {
     if (!(in >> on)) return "error: say 0 or 1";
     if (word == "free") SetFree(ctx, on != 0);
     if (word == "hud") g_hide_hud = !on;
-    if (word == "menu") SetMenu(ctx, on != 0);
+    if (word == "menu") {
+      // Opened over the cinematic, the menu stays with the moment on screen.
+      if (g_before.on) g_before.on = false, director::Command(ctx, "pause 1", word), director::Command(ctx, Format("seek %.6f", director::Get().clock), word);
+      SetMenu(ctx, on != 0);
+    }
     if (word == "freeze") {
       g_frozen = on != 0;
       ApplySpeed(ctx);
     }
     return Describe(ctx);
+  }
+  if (word == "fly") {
+    int on = 0;
+    if (!(in >> on)) return "error: say 0 or 1";
+    if (!g_menu) return Describe(ctx);
+    if (g_flying = on != 0; on) SetFree(ctx, true);
+    else if (window::PointerLocked()) ui::Say("The game holds the mouse. Turn off mouse control in its launcher to use the menu.");
+    return Describe(ctx);
+  }
+  if (word == "hide") return SetHidden(ctx, !g_clean), Describe(ctx);
+  if (word == "folder") {
+    // Windows opens it on a thread that may wait.
+    std::filesystem::path folder = director::Folder();
+    if (folder.empty()) return "error: Dolly's folder was not found";
+    std::error_code ignored;
+    for (const char* sub : {"takes", "paths", "looks", "luts"}) std::filesystem::create_directories(folder / sub, ignored);
+    const HANDLE thread = CreateThread(nullptr, 0, [](void* p) -> DWORD {
+      const std::unique_ptr<std::wstring> at(static_cast<std::wstring*>(p));
+      ShellExecuteW(nullptr, L"open", at->c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+      return 0;
+    }, new std::wstring(folder.wstring()), 0, nullptr);
+    if (thread) CloseHandle(thread);
+    return Describe(ctx);
+  }
+  if (word == "level") return camera::Level(), Describe(ctx);
+  if (word == "fullscreen") return window::ToggleFullScreen(), Describe(ctx);
+  if (word == "cinematic") {
+    if (!g_before.on) return StartCinematic(ctx);
+    // Stopped by hand: the take waits here.
+    if (std::string reply; g_before.playing || g_before.menu) director::Command(ctx, "pause 1", reply), director::Command(ctx, Format("seek %.6f", director::Get().clock), reply);
+    else director::Command(ctx, "play 0", reply);
+    return Describe(ctx);
+  }
+  if (word == "view") {
+    in >> word;
+    if (word != "own" && word != "path") return "error: view own or path";
+    return SetView(ctx, word == "own"), Describe(ctx);
   }
   if (word == "speed") {
     float v = 1;
@@ -328,7 +409,7 @@ std::string Execute(PPCContext& ctx, const std::string& line) {
     return Describe(ctx);
   }
   std::string reply;
-  return director::Command(ctx, line, reply) ? reply : std::string("error: unknown command");
+  return looks::Command(line, reply) || director::Command(ctx, line, reply) ? reply : std::string("error: unknown command");
 }
 
 std::string Command(const std::string& line) {
@@ -339,6 +420,7 @@ std::string Command(const std::string& line) {
     const std::string left = OnTitleThread([](PPCContext& ctx) {
       SetFree(ctx, false);
       director::Leave();
+      looks::Leave();
       input::KeepFromGame(false);
       g_speed = 1;
       g_frozen = g_hide_hud = g_clean = false;
@@ -351,16 +433,25 @@ std::string Command(const std::string& line) {
   }
 #ifdef DOLLY_DEV
   // Keyboard and mouse as if from Windows, and a picture with the menu in it, for tests on a desktop nobody sees.
-  if (word == "key!" || word == "button!" || word == "wheel!" || word == "mouse!" || word == "type!") {
+  if (word == "key!" || word == "button!" || word == "wheel!" || word == "mouse!" || word == "type!" || word == "turn!") {
     int a = 0, b = 0;
     in >> a >> b;
     static LPARAM at = 0;
     if (word == "key!") window::Post(b ? WM_KEYDOWN : WM_KEYUP, a, 0);
     if (word == "type!") window::Post(WM_CHAR, a, 0);
     if (word == "mouse!") window::Post(WM_MOUSEMOVE, 0, at = MAKELPARAM(a, b));
-    if (word == "button!") window::Post((a ? WM_RBUTTONDOWN : WM_LBUTTONDOWN) + !b, 0, at);
+    if (word == "button!") window::Post((a == 2 ? WM_MBUTTONDOWN : a ? WM_RBUTTONDOWN : WM_LBUTTONDOWN) + !b, 0, at);
+    if (word == "turn!") window::Turn(a, b);
     if (word == "wheel!") window::Post(WM_MOUSEWHEEL, MAKEWPARAM(0, a * WHEEL_DELTA), at);
     return "ok";
+  }
+  if (word == "depths!") {
+    int only = -1;
+    in >> only;
+    float planes[2];
+    camera::Planes(planes[0], planes[1]);
+    const std::string seen = dolly::effects::DepthsSeen(only);
+    return Format("near %g far %g focus %g | ", planes[0], planes[1], looks::FocusNow()) + seen;
   }
   if (word == "shot!") return overlay::Shot(line.substr(6)) ? "ok" : "error: no picture";
 #endif
@@ -499,6 +590,7 @@ DWORD WINAPI Main(void* self) {
   }
   dolly::art::Load(GameData());
   Log("menu: the game's letters %s", dolly::art::Letters() ? "read" : "not found, using Windows'");
+  if (const auto folder = director::Folder(); !folder.empty()) ui::LoadKeys(folder / L"keys.txt");
   std::string problem;
   bool drawing = false;
   for (int i = 0; i < 120 && !(drawing = window::Install() && overlay::Install(problem)); ++i) Sleep(500);
@@ -518,7 +610,7 @@ DWORD WINAPI Main(void* self) {
   }
   g_leave = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   dolly::pipe::Start(Command);
-  ui::Say("Press [F8] for Dolly");
+  ui::Say("Press [@free-camera] for Dolly");
   Log("ready");
   WaitForSingleObject(g_leave, INFINITE);
   dolly::pipe::Stop();

@@ -7,6 +7,8 @@
 #include <atomic>
 #include <mutex>
 
+#include "core/keymap.h"
+
 namespace dolly::window {
 namespace {
 HWND g_window = nullptr;
@@ -23,10 +25,9 @@ unsigned g_buttons = 0;  // mouse buttons whose press Dolly took
 std::atomic<int> g_inside{0};
 std::atomic<int> g_pointer{0};
 
-// The keys Dolly owns at all times.
-bool IsHotkey(WPARAM key) { return key == VK_F2 || key == VK_F6 || key == VK_F8 || key == VK_F11 || key == VK_F12; }
+std::uint8_t g_hotkeys[256] = {};
 // The port's own keys keep working under the menu. Windows keeps its own too.
-bool IsPorts(WPARAM key) { return key == VK_F1 || key == VK_F3 || key == VK_F4 || key == VK_F5 || key == VK_F7 || key == VK_F9 || key == VK_F10 || key == VK_LWIN || key == VK_RWIN; }
+bool IsPorts(WPARAM key) { return GameKeeps(static_cast<int>(key)) || key == VK_LWIN || key == VK_RWIN; }
 
 // Puts the pointer back in the middle. Where it really ended up is what the next move counts from: display scaling can put it
 // a pixel off, and Windows can refuse.
@@ -53,7 +54,7 @@ void ShowPointer() {
   SetCursor(LoadCursorW(nullptr, shape));
 }
 
-void Push(const Event& e);
+void Push(Event e);
 
 // Starts and ends looking on the window's own thread, where the pointer may be hidden. True when it changed. Needs the lock.
 bool UpdateLook(HWND window) {
@@ -83,7 +84,8 @@ bool UpdateLook(HWND window) {
   return true;
 }
 
-void Push(const Event& e) {
+void Push(Event e) {
+  e.ctrl = g_input.held[VK_CONTROL], e.shift = g_input.held[VK_SHIFT], e.alt = g_input.held[VK_MENU];
   // Only the newest of a run of moves matters, and a game that is loading must not fill the queue with them.
   if (!g_input.events.empty() && e.type == Event::kMouse && g_input.events.back().type == Event::kMouse) {
     g_input.events.back() = e;
@@ -107,15 +109,16 @@ bool Handle(HWND window, UINT message, WPARAM w, LPARAM l) {
     case WM_SYSKEYUP: {
       const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
       if (w > 255) return false;
-      const bool hotkey = IsHotkey(w);
-      const bool system = message == WM_SYSKEYDOWN && w != VK_F10 && w != VK_MENU;  // Alt+Tab, Alt+F4, Alt+Enter
+      const bool system = message == WM_SYSKEYDOWN && (w == VK_F4 || w == VK_RETURN || w == VK_TAB || w == VK_ESCAPE);  // with Alt
+      const int with = (g_input.held[VK_CONTROL] ? 1 : 0) + (g_input.held[VK_SHIFT] ? 2 : 0) + (g_input.held[VK_MENU] ? 4 : 0);
+      const bool hotkey = (g_hotkeys[w] >> with & 1) && !system;
       if (hotkey || (ours && !system) || !down) {
         Event e{Event::kKey};
         e.down = down;
         e.repeat = down && (l & (1 << 30));
         e.code = static_cast<std::uint32_t>(w);
-        Push(e);
         g_input.held[w] = down;
+        Push(e);
       }
       // The game always learns that a key went up, so nothing stays held when the menu opens.
       // Alt goes through too, or Alt+F4 would stop working.
@@ -130,6 +133,8 @@ bool Handle(HWND window, UINT message, WPARAM w, LPARAM l) {
         Push(e);
       }
       return true;
+    case WM_SYSCHAR: return ours;  // Alt is a key like any other while flying, and must not open the window's menu
+    case WM_SYSCOMMAND: return ours && (w & 0xFFF0) == SC_KEYMENU;
     case WM_MOUSEMOVE: {
       if (UpdateLook(window)) return true;
       const POINT at{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
@@ -151,12 +156,14 @@ bool Handle(HWND window, UINT message, WPARAM w, LPARAM l) {
     }
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_LBUTTONUP:
     case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: case WM_RBUTTONUP:
-    case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: case WM_MBUTTONUP: {
+    case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: case WM_MBUTTONUP:
+    case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK: case WM_XBUTTONUP: {
       Event e{Event::kButton};
-      e.code = message <= WM_LBUTTONDBLCLK ? 0 : message <= WM_RBUTTONDBLCLK ? 1 : 2;
-      e.down = message != WM_LBUTTONUP && message != WM_RBUTTONUP && message != WM_MBUTTONUP;
+      e.code = message <= WM_LBUTTONDBLCLK ? 0 : message <= WM_RBUTTONDBLCLK ? 1 : message <= WM_MBUTTONDBLCLK ? 2 : GET_XBUTTON_WPARAM(w) == XBUTTON1 ? 3 : 4;
+      e.down = message != WM_LBUTTONUP && message != WM_RBUTTONUP && message != WM_MBUTTONUP && message != WM_XBUTTONUP;
       const unsigned bit = 1u << e.code;
       if (e.down ? !ours : !(g_buttons & bit)) return false;
+      if (e.code >= 2) g_input.held[VK_MBUTTON + e.code - 2] = e.down;
       Push(e);
       // Held buttons keep reporting outside the window, and their release is Dolly's even when the menu has closed since.
       if (e.down) g_buttons |= bit, SetCapture(window);
@@ -186,11 +193,28 @@ bool Handle(HWND window, UINT message, WPARAM w, LPARAM l) {
   return false;
 }
 
+// The game's window belongs to SDL, which has to know about the change, on the window's own thread.
+void SwitchFullScreen() {
+  const HMODULE sdl = GetModuleHandleW(L"SDL3.dll");
+  if (!sdl) return;
+  const auto windows = reinterpret_cast<void** (*)(int*)>(GetProcAddress(sdl, "SDL_GetWindows"));
+  const auto flags = reinterpret_cast<std::uint64_t (*)(void*)>(GetProcAddress(sdl, "SDL_GetWindowFlags"));
+  const auto set = reinterpret_cast<bool (*)(void*, bool)>(GetProcAddress(sdl, "SDL_SetWindowFullscreen"));
+  const auto release = reinterpret_cast<void (*)(void*)>(GetProcAddress(sdl, "SDL_free"));
+  if (!windows || !flags || !set || !release) return;
+  int count = 0;
+  void** all = windows(&count);
+  if (!all) return;
+  if (count > 0) set(all[0], !(flags(all[0]) & 1));  // SDL_WINDOW_FULLSCREEN
+  release(all);
+}
+
 LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM w, LPARAM l) {
   struct Inside {
     Inside() { ++g_inside; }
     ~Inside() { --g_inside; }
   } inside;
+  if (message == g_wake && w == 1) return SwitchFullScreen(), 0;
   if (Handle(window, message, w, l)) return message == WM_SETCURSOR ? TRUE : 0;
   return CallWindowProcW(g_original, window, message, w, l);
 }
@@ -232,6 +256,12 @@ void Set(const Mode& mode) {
   PostMessageW(g_window, g_wake, 0, 0);
 }
 
+void SetHotkeys(const std::uint8_t (&keys)[256]) {
+  std::lock_guard lock(g_lock);
+  std::copy(std::begin(keys), std::end(keys), g_hotkeys);
+}
+void ToggleFullScreen() { PostMessageW(g_window, g_wake, 1, 0); }
+
 void SetPointer(int cursor) { g_pointer = cursor; }
 
 bool PointerLocked() {
@@ -251,6 +281,10 @@ Input Take() {
 }
 
 #ifdef DOLLY_DEV
+void Turn(int x, int y) {
+  std::lock_guard lock(g_lock);
+  if (g_looking) g_input.look_x += x, g_input.look_y += y;
+}
 void Post(std::uint32_t message, std::uintptr_t w, std::intptr_t l) { PostMessageW(g_window, message, w, l); }
 #endif
 }  // namespace dolly::window

@@ -12,6 +12,8 @@
 
 #include "backends/imgui_impl_vulkan.h"
 #include "imgui.h"
+#include "plugin/effects.h"
+#include "plugin/vulkan.h"
 #include "ui/style.h"
 
 namespace dolly::overlay {
@@ -19,60 +21,13 @@ namespace {
 // The game keeps its Vulkan functions in a table of its own. These are its slots in the one supported build.
 constexpr std::uintptr_t kSurfaceCaps = 0x22A41C0, kAcquire = 0x22A41E0, kCreateSwapchain = 0x22A41E8, kPresent = 0x22A4200;
 
-template <class F>
-struct Slot {
-  std::atomic<F>* at = nullptr;
-  F original = nullptr;
-  bool Set(std::uintptr_t rva, F ours) {
-    if (at) return true;
-    auto* slot = reinterpret_cast<std::atomic<F>*>(reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr)) + rva);
-    original = slot->load();
-    MEMORY_BASIC_INFORMATION m{};
-    if (!original || !VirtualQuery(reinterpret_cast<void*>(original), &m, sizeof m) || !(m.Protect & 0xF0)) return false;  // not filled in yet
-    slot->store(ours);
-    at = slot;
-    return true;
-  }
-  void Restore() {
-    if (at) at->store(original);
-    at = nullptr;
-  }
-};
 Slot<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR> g_caps;
 Slot<PFN_vkAcquireNextImageKHR> g_acquire;
 Slot<PFN_vkCreateSwapchainKHR> g_create;
 Slot<PFN_vkQueuePresentKHR> g_present;
-std::atomic<int> g_inside{0};  // threads inside one of the detours
-struct Inside {
-  Inside() { ++g_inside; }
-  ~Inside() { --g_inside; }
-};
-
-PFN_vkVoidFunction Load(const char* name, void* = nullptr) {
-  return reinterpret_cast<PFN_vkVoidFunction>(GetProcAddress(GetModuleHandleW(L"vulkan-1.dll"), name));
-}
-#define DOLLY_VK(X)                                                                                                                       \
-  X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetSwapchainImagesKHR) X(vkCreateRenderPass)      \
-  X(vkDestroyRenderPass) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateFramebuffer) X(vkDestroyFramebuffer) X(vkCreateCommandPool) \
-  X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkResetCommandBuffer) X(vkBeginCommandBuffer) X(vkEndCommandBuffer)               \
-  X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkQueueSubmit)      \
-  X(vkQueueWaitIdle) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCreateBuffer)    \
-  X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkMapMemory)
-struct Vk {
-#define X(f) PFN_##f f = nullptr;
-  DOLLY_VK(X)
-#undef X
-  bool Bind() {
-    bool ok = true;
-#define X(f) ok = ok && (f = reinterpret_cast<PFN_##f>(Load(#f)));
-    DOLLY_VK(X)
-#undef X
-    return ok;
-  }
-} vk;
-
 // ---- the presenting thread's side
 struct Image {
+  VkImage image = VK_NULL_HANDLE;
   VkImageView view = VK_NULL_HANDLE;
   VkFramebuffer frame = VK_NULL_HANDLE;
   VkSemaphore drawn = VK_NULL_HANDLE;
@@ -107,8 +62,6 @@ std::string g_shot;
 HANDLE g_shot_done = nullptr;
 #endif
 
-bool Ok(VkResult r) { return r == VK_SUCCESS; }
-
 void DropImages() {
   for (Turn& t : g_turns)
     if (t.fence) vk.vkWaitForFences(g_device, 1, &t.fence, VK_TRUE, 1'000'000'000), vk.vkDestroyFence(g_device, t.fence, nullptr);
@@ -119,6 +72,7 @@ void DropImages() {
     if (i.drawn) vk.vkDestroySemaphore(g_device, i.drawn, nullptr);
   }
   g_images.clear();
+  effects::DropSized();
   if (g_pool) vk.vkDestroyCommandPool(g_device, g_pool, nullptr);
   g_pool = VK_NULL_HANDLE;
 }
@@ -156,8 +110,8 @@ bool MakePass() {
   sub.pColorAttachments = &ref;
   constexpr VkPipelineStageFlags kDraw = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
   constexpr VkAccessFlags kAccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  const VkSubpassDependency order[2] = {{VK_SUBPASS_EXTERNAL, 0, kDraw, kDraw, 0, kAccess, 0},
-                                        {0, VK_SUBPASS_EXTERNAL, kDraw, VK_PIPELINE_STAGE_TRANSFER_BIT, kAccess, VK_ACCESS_TRANSFER_READ_BIT, 0}};
+  const VkSubpassDependency order[2] = {{VK_SUBPASS_EXTERNAL, 0, kDraw, kDraw, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, kAccess, 0},
+                                        {0, VK_SUBPASS_EXTERNAL, kDraw, kDraw | VK_PIPELINE_STAGE_TRANSFER_BIT, kAccess, kAccess | VK_ACCESS_TRANSFER_READ_BIT, 0}};
   VkRenderPassCreateInfo c{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
   c.attachmentCount = 1;
   c.pAttachments = &a;
@@ -177,6 +131,7 @@ bool MakeImages(std::uint32_t family) {
   if (!Ok(vk.vkCreateCommandPool(g_device, &pool, nullptr, &g_pool))) return false;
   for (VkImage image : images) {
     Image& i = g_images.emplace_back();
+    i.image = image;
     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     view.image = image;
     view.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -211,7 +166,7 @@ bool Prepare(VkQueue queue) {
     return false;
   }
   if (g_backend) return true;
-  ImGui_ImplVulkan_LoadFunctions(VK_API_VERSION_1_2, Load);
+  ImGui_ImplVulkan_LoadFunctions(VK_API_VERSION_1_2, LoadVulkan);
   ImGui_ImplVulkan_InitInfo info{};
   info.ApiVersion = VK_API_VERSION_1_2;  // what the game asked for
   info.Instance = reinterpret_cast<VkInstance>(1);  // only checked for being there: the backend never uses it for one window
@@ -230,8 +185,13 @@ bool Prepare(VkQueue queue) {
 
 #ifdef DOLLY_DEV
 // Copies the finished picture to a file. Called with the interface lock, inside the present, so waiting is fine.
+VkExtent2D g_shot_size{};
 void Copy(VkCommandBuffer commands, VkImage image, VkBuffer& buffer, VkDeviceMemory& memory) {
-  const VkDeviceSize bytes = VkDeviceSize{4} * g_size.width * g_size.height;
+  // A name with ".depth" asks for the game's depth instead: the same kind of file, with a number for each pixel.
+  const bool depth = g_shot.find(".depth") != std::string::npos;
+  g_shot_size = g_size;
+  if (depth && !effects::DepthPicture(image, g_shot_size)) return;
+  const VkDeviceSize bytes = VkDeviceSize{4} * g_shot_size.width * g_shot_size.height;
   VkBufferCreateInfo b{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   b.size = bytes;
   b.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -245,17 +205,17 @@ void Copy(VkCommandBuffer commands, VkImage image, VkBuffer& buffer, VkDeviceMem
   while (m.memoryTypeIndex < has.memoryTypeCount && !((need.memoryTypeBits >> m.memoryTypeIndex & 1) && (has.memoryTypes[m.memoryTypeIndex].propertyFlags & kHost) == kHost)) ++m.memoryTypeIndex;
   if (!Ok(vk.vkAllocateMemory(g_device, &m, nullptr, &memory)) || !Ok(vk.vkBindBufferMemory(g_device, buffer, memory, 0))) return;
   VkImageMemoryBarrier turn{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-  turn.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+  turn.srcAccessMask = depth ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
   turn.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-  turn.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  turn.oldLayout = depth ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
   turn.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
   turn.srcQueueFamilyIndex = turn.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   turn.image = image;
   turn.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-  vk.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &turn);
+  vk.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &turn);
   VkBufferImageCopy copy{};
   copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-  copy.imageExtent = {g_size.width, g_size.height, 1};
+  copy.imageExtent = {g_shot_size.width, g_shot_size.height, 1};
   vk.vkCmdCopyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
   std::swap(turn.oldLayout, turn.newLayout);
   turn.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -265,9 +225,9 @@ void Copy(VkCommandBuffer commands, VkImage image, VkBuffer& buffer, VkDeviceMem
 void WriteShot(VkFence fence, VkBuffer buffer, VkDeviceMemory memory) {
   void* pixels = nullptr;
   if (memory && Ok(vk.vkWaitForFences(g_device, 1, &fence, VK_TRUE, 2'000'000'000)) && Ok(vk.vkMapMemory(g_device, memory, 0, VK_WHOLE_SIZE, 0, &pixels))) {
-    const DWORD bytes = 4 * g_size.width * g_size.height;
+    const DWORD bytes = 4 * g_shot_size.width * g_shot_size.height;
     BITMAPFILEHEADER file{0x4D42, 54 + bytes, 0, 0, 54};
-    BITMAPINFOHEADER info{40, static_cast<LONG>(g_size.width), -static_cast<LONG>(g_size.height), 1, 32, BI_RGB, bytes, 0, 0, 0, 0};
+    BITMAPINFOHEADER info{40, static_cast<LONG>(g_shot_size.width), -static_cast<LONG>(g_shot_size.height), 1, 32, BI_RGB, bytes, 0, 0, 0, 0};
     if (std::FILE* f = _fsopen(g_shot.c_str(), "wb", _SH_DENYRW)) {
       std::fwrite(&file, sizeof file, 1, f);
       std::fwrite(&info, sizeof info, 1, f);
@@ -288,7 +248,8 @@ bool Draw(VkQueue queue, const VkPresentInfoKHR& info, std::uint32_t index, VkSe
   // Built for this very picture size, or not at all: the window may have changed since.
   ImDrawData* data = g_show ? ImGui::GetDrawData() : nullptr;
   if (data && (data->DisplaySize.x != g_size.width || data->DisplaySize.y != g_size.height)) data = nullptr;
-  bool wanted = data != nullptr;
+  const bool effect = g_can_read && effects::Wanted();
+  bool wanted = data != nullptr || effect;
 #ifdef DOLLY_DEV
   const bool shot = !g_shot.empty() && g_can_read;
   wanted = wanted || shot;
@@ -299,6 +260,7 @@ bool Draw(VkQueue queue, const VkPresentInfoKHR& info, std::uint32_t index, VkSe
   if (!Ok(vk.vkWaitForFences(g_device, 1, &t.fence, VK_TRUE, 1'000'000'000))) return false;
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
   if (!Ok(vk.vkResetCommandBuffer(t.commands, 0)) || !Ok(vk.vkBeginCommandBuffer(t.commands, &begin))) return false;
+  if (effect) effects::Record({g_gpu, g_device, queue, g_format, g_size, g_pass}, t.commands, i.image, i.frame);
   VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
   pass.renderPass = g_pass;
   pass.framebuffer = i.frame;
@@ -309,15 +271,10 @@ bool Draw(VkQueue queue, const VkPresentInfoKHR& info, std::uint32_t index, VkSe
 #ifdef DOLLY_DEV
   VkBuffer buffer = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
-  if (shot) {
-    std::uint32_t n = static_cast<std::uint32_t>(g_images.size());
-    std::vector<VkImage> images(n);
-    vk.vkGetSwapchainImagesKHR(g_device, g_chain, &n, images.data());
-    Copy(t.commands, images[index], buffer, memory);
-  }
+  if (shot) Copy(t.commands, i.image, buffer, memory);
 #endif
   if (!Ok(vk.vkEndCommandBuffer(t.commands))) return false;
-  const std::vector<VkPipelineStageFlags> stages(info.waitSemaphoreCount, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+  const std::vector<VkPipelineStageFlags> stages(info.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   submit.waitSemaphoreCount = info.waitSemaphoreCount;
   submit.pWaitSemaphores = info.pWaitSemaphores;
@@ -347,6 +304,7 @@ void Leave(VkQueue queue) {
   if (g_backend) ImGui_ImplVulkan_Shutdown();
   g_backend = g_show = false;
   DropImages();
+  effects::Drop();
   if (g_pass) vk.vkDestroyRenderPass(g_device, g_pass, nullptr);
   g_pass = VK_NULL_HANDLE;
   SetEvent(g_gone);
@@ -372,9 +330,7 @@ VkResult VKAPI_CALL OnCreateSwapchain(VkDevice device, const VkSwapchainCreateIn
   std::lock_guard lock(g_ui);
   if (g_device) DropImages();  // the game has already waited for its queue
   VkSwapchainCreateInfoKHR c = *info;
-#ifdef DOLLY_DEV
   if (g_can_read) c.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-#endif
   const VkResult r = g_create.original(device, &c, allocator, chain);
   g_chain = Ok(r) ? *chain : VK_NULL_HANDLE;
   g_device = device;
@@ -441,7 +397,7 @@ bool Install(std::string& problem) {
     ui::LoadFonts();
   }
   if (!g_caps.Set(kSurfaceCaps, OnSurfaceCaps) || !g_create.Set(kCreateSwapchain, OnCreateSwapchain) || !g_present.Set(kPresent, OnPresent) ||
-      !g_acquire.Set(kAcquire, OnAcquire)) {
+      !g_acquire.Set(kAcquire, OnAcquire) || !effects::Install()) {
     problem = "The game's drawing functions are not where they should be.";
     return false;
   }
@@ -456,6 +412,7 @@ bool Remove() {
   g_acquire.Restore();
   g_create.Restore();
   g_present.Restore();
+  effects::Restore();
   for (int i = 0; i < 300 && g_inside; ++i) Sleep(10);
   if (g_inside) return false;
   if (!gone) Leave(VK_NULL_HANDLE);  // minimised: nothing was presented

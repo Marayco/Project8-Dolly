@@ -23,11 +23,13 @@ struct Key {
   Angles angles;    // roll adds up past a full turn
   float fov = 60;
   Ease ease = Ease::Smooth;
+  float focus = 0;  // metres, or 0 for what the look says
 };
 struct Sample {
   Vec3 position;
   Basis basis;
   float fov = 60;
+  float focus = 0, focus_next = 0, focus_share = 0;  // the two keys around, and how far it is from one to the other
 };
 
 struct Rules {

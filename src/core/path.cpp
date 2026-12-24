@@ -191,6 +191,7 @@ bool Path::Evaluate(double time, Vec3 skater, Sample& out) const {
                  Curve(a.angles.pitch, b.angles.pitch, c.angles.pitch, d.angles.pitch, a.time, b.time, c.time, d.time, t, false), 0};
   }
   look.roll = roll;
+  out.focus = b.focus, out.focus_next = c.focus, out.focus_share = b.ease == Ease::Smooth ? t * t * (3 - 2 * t) : t;
   out.basis = ToBasis(look);
   return true;
 }
@@ -203,7 +204,7 @@ std::string Path::Save() const {
   out << "look " << state_.rules.look_offset.x << ' ' << state_.rules.look_offset.y << ' ' << state_.rules.look_offset.z << '\n';
   for (const Key& k : state_.keys)
     out << "key " << k.time << ' ' << k.position.x << ' ' << k.position.y << ' ' << k.position.z << ' ' << k.angles.yaw << ' ' << k.angles.pitch << ' '
-        << k.angles.roll << ' ' << k.fov << ' ' << kEaseNames[static_cast<int>(k.ease)] << '\n';
+        << k.angles.roll << ' ' << k.fov << ' ' << kEaseNames[static_cast<int>(k.ease)] << ' ' << k.focus << '\n';
   return out.str();
 }
 
@@ -236,6 +237,7 @@ bool Path::Load(const std::string& text, std::string& problem) {
       ok = ok && name != std::end(kEaseNames) && k.fov > 1 && k.fov < 170 && std::isfinite(k.time) && (next.state_.keys.empty() || k.time > next.state_.keys.back().time);
       if (ok) {
         k.ease = static_cast<Ease>(name - std::begin(kEaseNames));
+        if (!(row >> k.focus) || !(k.focus >= 0 && k.focus < 10000)) k.focus = 0;  // older paths have none
         next.state_.keys.push_back(k);
       }
     } else {
