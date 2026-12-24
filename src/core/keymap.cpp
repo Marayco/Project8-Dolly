@@ -66,7 +66,7 @@ const std::vector<KeyBinding>& DefaultBindings() {
       Everywhere("stop", "Stop", {F(4)}, {}, true),
       Everywhere("pause", "Play or pause", {'N'}),
       Everywhere("freeze", "Freeze the game"),
-      Everywhere("pointer", "Fly, or use the menu", {kTab}),
+      Everywhere("pointer", "Keep the mouse on the camera", {kTab}),
       Everywhere("hide", "Hide everything", {'H'}),
       Hold("fly-forward", "Forward", 'W'),
       Hold("fly-back", "Back", 'S'),
@@ -164,8 +164,8 @@ const KeyBinding* Keymap::Press(const Chord& pressed, bool flying) const {
   };
   if (const KeyBinding* b = find()) return b;
   // Shift, Ctrl and Alt fly the camera, so they may be down for that reason alone.
-  if (flying && !flies(c.key) && (c.ctrl || c.shift || c.alt)) {
-    if (flies(kCtrl)) c.ctrl = false;
+  if (!flies(c.key) && (c.ctrl || c.shift || c.alt)) {
+    if (flying && flies(kCtrl)) c.ctrl = false;
     if (flies(kShift)) c.shift = false;
     if (flies(kAlt)) c.alt = false;
     if (const KeyBinding* b = find()) return b;
@@ -175,9 +175,10 @@ const KeyBinding* Keymap::Press(const Chord& pressed, bool flying) const {
   return nullptr;
 }
 
-bool Keymap::Held(std::string_view id, const bool (&down)[256]) const {
+bool Keymap::Held(std::string_view id, const bool (&down)[256], bool flying) const {
   const KeyBinding* b = Find(id);
-  return b && ((b->chords[0].key && down[b->chords[0].key & 255]) || (b->chords[1].key && down[b->chords[1].key & 255]));
+  return b && (flying || !down[kCtrl]) &&
+         std::any_of(std::begin(b->chords), std::end(b->chords), [&](const Chord& c) { return c.key && down[c.key & 255] && (flying || !Exact(c, KeyScope::Editor)); });
 }
 
 bool Keymap::Take(const KeyBinding& from, const Chord& chord, std::string* taken_from) {

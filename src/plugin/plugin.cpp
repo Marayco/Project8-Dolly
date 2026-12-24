@@ -146,7 +146,9 @@ void Hide() {
 void SetMenu(PPCContext& ctx, bool on) {
   if (!on && g_menu) Hide();
   if (!on && director::Get().playing) Execute(ctx, "play 0");
-  g_menu = g_flying = on;
+  g_menu = on;
+  g_flying = false;
+  if (on && window::PointerLocked()) ui::Say("The game holds the mouse. Turn off mouse control in its launcher to use the menu.");
   g_clean = g_turning = g_has_own = false;
   SetFree(ctx, on);
 }
@@ -161,7 +163,7 @@ void SetHidden(PPCContext& ctx, bool on) {
   if (on == g_clean || (!on && !camera::Free() && !director::Get().playing)) return;
   if (!on && g_before.on) StayHere(ctx);
   if (on) Hide();
-  else g_menu = true, g_flying = camera::Free();
+  else g_menu = true, g_flying = false;
   g_clean = on;
   if (on && !camera::Free() && !director::Get().playing) SetFree(ctx, true);
 }
@@ -227,11 +229,14 @@ void TellHotkeys() {
 // The keyboard and mouse, once a frame. The controller stays with the skater.
 void Controls(PPCContext& ctx, const window::Input& in, const overlay::Focus& focus, float seconds) {
   camera::Flight fly;
-  const auto flying = [] { return camera::Free() && (!g_menu || g_flying || g_turning); };
+  // The pointer is there to be used, and goes away only while the mouse turns the camera: with the right button held, or for
+  // as long as they choose. The keys move the camera either way.
+  const auto looking = [] { return camera::Free() && (g_turning || (g_menu && g_flying)); };
+  const auto flying = [&] { return camera::Free() && (!g_menu || looking()); };
   for (const window::Event& e : in.events) {
     const bool working = g_menu || g_clean || camera::Free() || director::Get().playing;
     if (e.type == window::Event::kButton && e.code == 1) {
-      g_turning = e.down && g_menu && !(g_flying && camera::Free()) && !focus.mouse;
+      g_turning = e.down && (g_menu ? !looking() && !focus.mouse : camera::Free());
       if (g_turning) g_flying = false;
       if (g_turning && !camera::Free()) SetFree(ctx, true);
     }
@@ -264,11 +269,12 @@ void Controls(PPCContext& ctx, const window::Input& in, const overlay::Focus& fo
     if (const dolly::KeyBinding* b = ui::Map().Press(pressed, flying()); b && (working || b->always)) ui::Do(StageNow(ctx), b->id, e.repeat);
   }
   if (g_before.on && !Showing()) EndShow(ctx);
-  if (!g_menu) g_turning = false;
+  if (!camera::Free()) g_turning = false;
   if (g_clean && !camera::Free() && !director::Get().playing) g_clean = false, SetFree(ctx, false);  // back to plain skating
-  if (flying() && !focus.typing) {
+  if (camera::Free() && !focus.typing && !ui::Listening()) {
+    const bool all = flying();
     const dolly::Keymap& keys = ui::Map();
-    const auto axis = [&](const char* plus, const char* minus) { return (keys.Held(plus, in.held) ? 1.f : 0.f) - (keys.Held(minus, in.held) ? 1.f : 0.f); };
+    const auto axis = [&](const char* plus, const char* minus) { return (keys.Held(plus, in.held, all) ? 1.f : 0.f) - (keys.Held(minus, in.held, all) ? 1.f : 0.f); };
     fly.move = {axis("fly-right", "fly-left"), axis("fly-up", "fly-down"), axis("fly-forward", "fly-back")};
     fly.roll = axis("roll-right", "roll-left");
     fly.speed = g_fly_speed * (keys.Held("fly-fast", in.held) ? 4.f : 1.f) * (keys.Held("fly-slow", in.held) ? 0.25f : 1.f);
@@ -277,7 +283,7 @@ void Controls(PPCContext& ctx, const window::Input& in, const overlay::Focus& fo
   fly.look_y = in.look_y;
   camera::Fly(fly, seconds);
   TellHotkeys();
-  window::Set({g_menu, flying(), g_menu || g_clean || camera::Free() || director::Get().playing});
+  window::Set({g_menu, looking(), g_menu || g_clean || camera::Free() || director::Get().playing});
 }
 
 void DrawFrame(PPCContext& ctx, std::uint8_t* base) {

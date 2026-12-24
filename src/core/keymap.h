@@ -38,7 +38,8 @@ class Keymap {
   const KeyBinding* Find(std::string_view id) const;
   // The binding a press belongs to, or null. A held key belongs to nobody: ask Held.
   const KeyBinding* Press(const Chord& pressed, bool flying) const;
-  bool Held(std::string_view id, const bool (&down)[256]) const;
+  // With the pointer out, a key that means something there, or one pressed with Ctrl, does not fly.
+  bool Held(std::string_view id, const bool (&down)[256], bool flying = true) const;
 
   // Takes the chord away from whatever could see the same press, and says what that was. False when it cannot be used.
   bool Set(std::string_view id, int slot, const Chord& chord, std::string* taken_from = nullptr);

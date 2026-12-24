@@ -816,11 +816,14 @@ float Bottom(const Stage& s) {
     const std::string a = Caps(one), b = other ? Caps(other) : "";
     if (!a.empty() || !b.empty()) prompts.push_back({a + (a.empty() || b.empty() ? "" : "/") + b, does});
   };
+  const auto walk = [&] {
+    const std::string move[] = {Caps("fly-forward"), Caps("fly-left"), Caps("fly-back"), Caps("fly-right")};
+    if (std::none_of(std::begin(move), std::end(move), [](const std::string& m) { return m.empty(); })) prompts.push_back({move[0] + ' ' + move[1] + ' ' + move[2] + ' ' + move[3], "MOVE"});
+  };
   if (s.flying) {
     prompt("pointer", nullptr, "MENU");
     prompts.push_back({"MOUSE", "LOOK"});
-    const std::string move[] = {Caps("fly-forward"), Caps("fly-left"), Caps("fly-back"), Caps("fly-right")};
-    if (std::none_of(std::begin(move), std::end(move), [](const std::string& m) { return m.empty(); })) prompts.push_back({move[0] + ' ' + move[1] + ' ' + move[2] + ' ' + move[3], "MOVE"});
+    walk();
     prompt("fly-up", "fly-down", "UP/DOWN");
     prompt("fly-fast", "fly-slow", "FAST/SLOW");
     prompt("speed-down", "speed-up", "SPEED");
@@ -829,8 +832,8 @@ float Bottom(const Stage& s) {
     prompt("level", nullptr, "LEVEL");
     prompt("key", nullptr, "ADD KEY");
   } else {
-    prompt("pointer", nullptr, "FLY");
     prompts.push_back({"RIGHT_MOUSE", "LOOK"});
+    walk();
     prompt("step-back", "step-forward", "STEP");
     prompt("prev-key", "next-key", "KEYS");
     prompt("camera-view", nullptr, "PATH VIEW");
@@ -996,7 +999,7 @@ void Do(const Stage& s, std::string_view id, bool repeat) {
       if (std::exchange(g_fly_after, false)) Run(s, "fly 1");
       return;
     }
-    const bool flew = s.flying || !s.open;
+    const bool flew = s.flying;
     show(g_tab);
     g_fly_after = flew;
     OpenPalette();

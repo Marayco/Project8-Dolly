@@ -101,7 +101,8 @@ bool Handle(HWND window, UINT message, WPARAM w, LPARAM l) {
   std::lock_guard lock(g_lock);
   const bool ours = g_mode.menu || g_mode.keys;
   if (message == g_wake) {
-    UpdateLook(window);
+    // The game hides the pointer, and Windows would not ask again before the mouse moves.
+    if (!UpdateLook(window) && g_mode.menu && !g_looking) ShowPointer();
     return true;
   }
   switch (message) {

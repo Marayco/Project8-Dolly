@@ -68,6 +68,17 @@ static void TestKeys() {
 
   CHECK(id({0x77}, true) == "free-camera" && id({0x71}, false) == "free-camera");
   CHECK(id({0x72}, true) == "cinematic" && id({0x73}, true) == "stop" && id({0x75}, false) == "record" && id({'N'}, true) == "pause");
+  // With the pointer out the camera still moves, but not by what means something there.
+  {
+    bool down[256] = {};
+    down['W'] = down[' '] = down['E'] = down[0x10] = true;
+    CHECK(m.Held("fly-forward", down, false) && m.Held("fly-up", down, false) && m.Held("fly-fast", down, false));
+    down['E'] = false;
+    CHECK(!m.Held("fly-up", down, false) && m.Held("fly-up", down));
+    down[0x11] = true;
+    CHECK(!m.Held("fly-forward", down, false) && !m.Held("fly-down", down, false) && m.Held("fly-down", down));
+    CHECK(id({'K', false, true}, false) == "key" && id({'Z', true}, false) == "undo" && id({'S', true}, false) == "save-film");
+  }
   CHECK(id({' '}, false) == "play" && id({' '}, true).empty());                      // up while flying
   CHECK(id({'S', true}, false) == "save-film" && id({'S', true}, true).empty());     // back and down while flying
   CHECK(id({'K', true}, true) == "palette" && id({'K'}, true) == "key" && id({'K', false, true}, true) == "key");
