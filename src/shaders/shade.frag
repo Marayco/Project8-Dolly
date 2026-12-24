@@ -23,6 +23,7 @@ void main() {
   if (far >= 1.0) return;
   vec3 normal = normalize(cross(Slope(p, vec2(k.texel.x * 2.0, 0.0)), Slope(p, vec2(0.0, k.texel.y * 2.0))));
   if (dot(normal, p) > 0.0) normal = -normal;
+  // Another turn for every pixel: interleaved gradient noise, a formula by Jorge Jimenez (2014).
   const float turn = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) * 6.2831853;
   float open = 1.0;
   // Once for creases and once for the shade of bigger things.

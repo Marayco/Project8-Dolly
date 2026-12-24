@@ -21,6 +21,8 @@ struct Bits {
   }
 };
 
+// Building and reading the codes follows puff.c 2.3, copyright (C) 2002-2013 Mark Adler, zlib licence: rewritten and shortened here,
+// so this is not the original. See THIRD_PARTY_NOTICES.md.
 struct Codes {
   std::uint16_t count[16] = {}, symbol[288] = {};
   // False when more codes are claimed than fit.

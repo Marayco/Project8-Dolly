@@ -1,5 +1,6 @@
 #pragma once
 // Made by tools/build_shaders.py. Do not edit.
+// The grain and the sharpening in kGrade follow work by David Hoskins and by Advanced Micro Devices, both MIT licence. See THIRD_PARTY_NOTICES.md.
 #include <cstdint>
 
 namespace dolly::shaders {

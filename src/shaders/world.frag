@@ -31,6 +31,7 @@ void main() {
     const float bright = dot(c, vec3(0.2126, 0.7152, 0.0722));
     open = mix(open, 1.0, smoothstep(0.45, 0.95, bright));
     // Light also comes back from what is around, in its own colour, so coloured things do not go grey.
+    // The curve is from "Practical Realtime Strategies for Accurate Indirect Occlusion" by Jorge Jimenez and others (2016).
     const vec3 own = min(c * 1.6, 0.9);
     c *= max(vec3(open), ((open * (2.0404 * own - 0.3324) + (0.6417 - 4.7951 * own)) * open + (2.7552 * own + 0.6903)) * open);
   }

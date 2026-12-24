@@ -17,6 +17,7 @@ layout(push_constant) uniform Constants {
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 colour;
 
+// After "Hash without Sine", copyright (c) 2014 David Hoskins, MIT licence. See THIRD_PARTY_NOTICES.md.
 float Noise(vec2 p, float seed) {
   vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973) + seed);
   q += dot(q, q.yzx + 33.33);
@@ -27,6 +28,7 @@ vec3 Shown(ivec2 at) {
   return k.balance.w > 0.5 ? c : FromLight(c);
 }
 // Stronger where the picture is soft and weaker where it already has an edge, so nothing gets a bright outline.
+// After AMD FidelityFX Contrast Adaptive Sharpening, copyright (c) 2017-2019 Advanced Micro Devices, Inc., MIT licence. See THIRD_PARTY_NOTICES.md.
 vec3 Crisp(ivec2 at) {
   const vec3 c = Shown(at), n = Shown(at + ivec2(0, -1)), s = Shown(at + ivec2(0, 1)), w = Shown(at + ivec2(-1, 0)), e = Shown(at + ivec2(1, 0));
   const vec3 low = min(c, min(min(n, s), min(w, e))), high = max(c, max(max(n, s), max(w, e)));

@@ -59,7 +59,8 @@ void Each(const Bytes& archive, std::uint32_t type, Use use) {
   }
 }
 
-// Where a 16-byte block of a tiled Xbox 360 texture is kept.
+// Where a 16-byte block of a tiled Xbox 360 texture is kept. The arithmetic follows Xenia (texture_address.h) and ReXGlue, which is
+// built on it: copyright Ben Vanik and the Xenia contributors, and Tom Clay, BSD 3-Clause. See THIRD_PARTY_NOTICES.md.
 std::size_t Tiled(std::uint32_t x, std::uint32_t y, std::uint32_t wide) {
   constexpr std::uint32_t log = 4;
   const std::uint32_t aligned = (wide + 31) & ~31u, macro = ((x >> 5) + (y >> 5) * (aligned >> 5)) << (log + 7), micro = ((x & 7) + ((y & 6) << 2)) << log;
