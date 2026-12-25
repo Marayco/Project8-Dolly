@@ -23,6 +23,9 @@ bool Command(PPCContext& ctx, const std::string& line, std::string& reply);  // 
 const Settings& Get();
 Status Now();
 int Pictures();  // how many the settings would make of the take and path on hand; 0 when there is nothing to film
+bool Framing();            // the one picture is still to come, and nothing of the game's own may be over it
+bool Moving();             // the film is past its first moment, so what changes now may take its time
+float Stretch();           // how many real seconds go by for each second of the film
 void Leave();
 void Closing();  // the window goes away, on any thread: makes the file whole before the game ends
 

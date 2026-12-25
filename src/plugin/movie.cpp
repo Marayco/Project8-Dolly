@@ -92,28 +92,33 @@ void ToVideo(const std::uint8_t* bgra, int source_width, int width, int height, 
 }
 }  // namespace
 
+bool WritePicture(const std::filesystem::path& to, const std::uint8_t* bgra, int source_width, int width, int height, std::string& problem) {
+  ComPtr<IWICImagingFactory> images;
+  ComPtr<IWICStream> file;
+  ComPtr<IWICBitmapEncoder> encoder;
+  ComPtr<IWICBitmapFrameEncode> frame;
+  ComPtr<IWICBitmap> picture;
+  ComPtr<IWICFormatConverter> plain;
+  WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+  const UINT row = static_cast<UINT>(source_width) * 4;
+  if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&images))) && SUCCEEDED(images->CreateStream(&file)) && SUCCEEDED(file->InitializeFromFilename(to.c_str(), GENERIC_WRITE)) &&
+      SUCCEEDED(images->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) && SUCCEEDED(encoder->Initialize(file.Get(), WICBitmapEncoderNoCache)) &&
+      SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) && SUCCEEDED(frame->SetSize(width, height)) &&
+      SUCCEEDED(frame->SetPixelFormat(&format)) &&
+      SUCCEEDED(images->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGR, row, row * height, const_cast<BYTE*>(bgra), &picture)) &&
+      SUCCEEDED(images->CreateFormatConverter(&plain)) && SUCCEEDED(plain->Initialize(picture.Get(), format, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) &&
+      SUCCEEDED(frame->WriteSource(plain.Get(), nullptr)) && SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit()))
+    return true;
+  return problem = "A picture could not be written. Is the disk full?", false;
+}
+
 bool Movie::Add(const std::uint8_t* bgra, std::string& problem) {
   Inside& m = *in_;
   const std::uint64_t n = m.count++;
   if (m.pictures) {
     wchar_t name[32];
     swprintf_s(name, L"%06llu.png", n + 1);
-    ComPtr<IWICStream> file;
-    ComPtr<IWICBitmapEncoder> encoder;
-    ComPtr<IWICBitmapFrameEncode> frame;
-    ComPtr<IWICBitmap> picture;
-    ComPtr<IWICFormatConverter> plain;
-    WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
-    const UINT row = static_cast<UINT>(m.source_width) * 4;
-    if (m.images && SUCCEEDED(m.images->CreateStream(&file)) && SUCCEEDED(file->InitializeFromFilename((m.to / name).c_str(), GENERIC_WRITE)) &&
-        SUCCEEDED(m.images->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) && SUCCEEDED(encoder->Initialize(file.Get(), WICBitmapEncoderNoCache)) &&
-        SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) && SUCCEEDED(frame->SetSize(m.width, m.height)) &&
-        SUCCEEDED(frame->SetPixelFormat(&format)) &&
-        SUCCEEDED(m.images->CreateBitmapFromMemory(m.width, m.height, GUID_WICPixelFormat32bppBGR, row, row * m.height, const_cast<BYTE*>(bgra), &picture)) &&
-        SUCCEEDED(m.images->CreateFormatConverter(&plain)) && SUCCEEDED(plain->Initialize(picture.Get(), format, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) &&
-        SUCCEEDED(frame->WriteSource(plain.Get(), nullptr)) && SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit()))
-      return true;
-    return problem = "A picture could not be written. Is the disk full?", false;
+    return WritePicture(m.to / name, bgra, m.source_width, m.width, m.height, problem);
   }
   const DWORD bytes = static_cast<DWORD>(m.width) * m.height * 3 / 2;
   ComPtr<IMFMediaBuffer> buffer;

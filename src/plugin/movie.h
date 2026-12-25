@@ -21,6 +21,9 @@ class Movie {
   std::unique_ptr<Inside> in_;
 };
 
+// One picture as a PNG file. Windows' COM has to be started on this thread.
+bool WritePicture(const std::filesystem::path& to, const std::uint8_t* bgra, int source_width, int width, int height, std::string& problem);
+
 // Adds up moments of one picture as light, for motion blur.
 class Exposure {
  public:

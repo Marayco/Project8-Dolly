@@ -69,6 +69,7 @@ const std::vector<KeyBinding>& DefaultBindings() {
       Everywhere("freeze", "Freeze the game"),
       Everywhere("pointer", "Keep the mouse on the camera", {kTab}),
       Everywhere("hide", "Hide everything", {'H'}),
+      Everywhere("frame", "Export this frame", {'P'}),
       Everywhere("undo", "Undo", With('Z')),
       Everywhere("redo", "Redo", With('Y')),
       Hold("fly-forward", "Forward", 'W'),
@@ -151,22 +152,28 @@ const KeyBinding* Keymap::Exact(const Chord& chord, KeyScope own) const {
   return nullptr;
 }
 
+bool Keymap::Flies(int key) const {
+  return std::any_of(bindings_.begin(), bindings_.end(), [&](const KeyBinding& b) { return b.held && (b.chords[0].key == key || b.chords[1].key == key); });
+}
+
 const KeyBinding* Keymap::Press(const Chord& pressed, bool flying) const {
   Chord c = Plain(pressed);
   if (!c.key) return nullptr;
   const KeyScope own = flying ? KeyScope::Flight : KeyScope::Editor, other = flying ? KeyScope::Editor : KeyScope::Flight;
-  const auto flies = [&](int key) {
-    return std::any_of(bindings_.begin(), bindings_.end(), [&](const KeyBinding& b) { return b.held && (b.chords[0].key == key || b.chords[1].key == key); });
-  };
+  const auto flies = [&](int key) { return Flies(key); };
+  // While flying, Ctrl flies down and is no part of a chord: Ctrl and Z sink and roll. Only what works everywhere still is one.
+  if (flying && c.ctrl && flies(kCtrl)) {
+    if (const KeyBinding* b = Exact(c, own); b && b->always) return b;
+    c.ctrl = false;
+  }
   const auto find = [&]() -> const KeyBinding* {
     if (const KeyBinding* b = Exact(c, own)) return b;
     // The other mode's keys answer as well, as long as they mean nothing in this one.
     return flying && flies(c.key) ? nullptr : Exact(c, other);
   };
   if (const KeyBinding* b = find()) return b;
-  // Shift, Ctrl and Alt fly the camera, so they may be down for that reason alone.
-  if (!flies(c.key) && (c.ctrl || c.shift || c.alt)) {
-    if (flying && flies(kCtrl)) c.ctrl = false;
+  // Shift and Alt fly the camera as well, so they may be down for that reason alone.
+  if (!flies(c.key) && (c.shift || c.alt)) {
     if (flies(kShift)) c.shift = false;
     if (flies(kAlt)) c.alt = false;
     if (const KeyBinding* b = find()) return b;
@@ -176,24 +183,13 @@ const KeyBinding* Keymap::Press(const Chord& pressed, bool flying) const {
   return nullptr;
 }
 
-bool Keymap::Held(std::string_view id, const bool (&down)[256], bool flying, bool ctrl_flies) const {
+bool Keymap::Held(std::string_view id, const bool (&down)[256], bool flying) const {
   const KeyBinding* b = Find(id);
-  // Ctrl and Z undo, also while Ctrl alone flies down and Z alone rolls. Every other key goes on doing what it does.
-  const auto chord = [&](int key) { return down[kCtrl] && key != kCtrl && down[key] && Exact({key, true, down[kShift], down[kAlt]}, KeyScope::Everywhere); };
-  const auto spent = [&](int key) {
-    if (key != kCtrl) return chord(key);
-    if (!ctrl_flies) return true;
-    for (int other = 1; other < 256; ++other)
-      if (chord(other)) return true;
-    return false;
-  };
+  // Where Ctrl does not fly, it makes a chord of the other key also while flying.
+  const auto chord = [&](int key) { return down[kCtrl] && !Flies(kCtrl) && Exact({key, true, down[kShift], down[kAlt]}, KeyScope::Flight); };
   return b && (flying || !down[kCtrl]) && std::any_of(std::begin(b->chords), std::end(b->chords), [&](const Chord& c) {
-           return c.key && down[c.key & 255] && (flying ? !spent(c.key & 255) : !Exact(c, KeyScope::Editor));
+           return c.key && down[c.key & 255] && (flying ? !chord(c.key & 255) : !Exact(c, KeyScope::Editor));
          });
-}
-bool Keymap::Uses(const KeyBinding& b, const Chord& pressed) const {
-  const Chord c = Plain(pressed);
-  return b.chords[0] == c || b.chords[1] == c;
 }
 
 bool Keymap::Take(const KeyBinding& from, const Chord& chord, std::string* taken_from) {

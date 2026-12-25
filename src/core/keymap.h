@@ -38,9 +38,8 @@ class Keymap {
   const KeyBinding* Find(std::string_view id) const;
   // The binding a press belongs to, or null. A held key belongs to nobody: ask Held.
   const KeyBinding* Press(const Chord& pressed, bool flying) const;
-  bool Uses(const KeyBinding& b, const Chord& pressed) const;  // exactly this, not just the key without its Ctrl
   // With the pointer out, a key that means something there, or one pressed with Ctrl, does not fly.
-  bool Held(std::string_view id, const bool (&down)[256], bool flying = true, bool ctrl_flies = true) const;  // ctrl_flies: Ctrl counts for flying, not for a chord
+  bool Held(std::string_view id, const bool (&down)[256], bool flying = true) const;
 
   // Takes the chord away from whatever could see the same press, and says what that was. False when it cannot be used.
   bool Set(std::string_view id, int slot, const Chord& chord, std::string* taken_from = nullptr);
@@ -54,6 +53,7 @@ class Keymap {
   unsigned revision() const { return revision_; }
 
  private:
+  bool Flies(int key) const;  // held, it moves the camera
   KeyBinding* Get(std::string_view id);
   const KeyBinding* Exact(const Chord& chord, KeyScope own) const;
   bool Take(const KeyBinding& from, const Chord& chord, std::string* taken_from);

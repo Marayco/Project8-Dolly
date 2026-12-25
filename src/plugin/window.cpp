@@ -159,6 +159,7 @@ bool Handle(HWND window, UINT message, WPARAM w, LPARAM l) {
           g_input.look_x += static_cast<float>(at.x - g_anchor.x);
           g_input.look_y += static_cast<float>(at.y - g_anchor.y);
           HoldPointer(window, at);
+          SetCursor(nullptr);  // with a button held, Windows never asks what it should look like
         }
         return true;
       }
@@ -184,7 +185,9 @@ bool Handle(HWND window, UINT message, WPARAM w, LPARAM l) {
       // Held buttons keep reporting outside the window, and their release is Dolly's even when the menu has closed since.
       if (e.down) g_buttons |= bit, SetCapture(window);
       else if (!(g_buttons &= ~bit)) ReleaseCapture();
-      return e.down;
+      // The game never saw the press. Told of the release alone, it shows its own pointer.
+      UpdatePointer(window);
+      return true;
     }
     case WM_MOUSEWHEEL: {
       if (!ours) return false;

@@ -27,6 +27,7 @@
 #include "plugin/guest.h"
 #include "plugin/input.h"
 #include "plugin/level.h"
+#include "plugin/lighting.h"
 #include "plugin/looks.h"
 #include "plugin/overlay.h"
 #include "plugin/pipe.h"
@@ -40,6 +41,7 @@
 namespace {
 namespace guest = dolly::guest;
 namespace level = dolly::level;
+namespace lighting = dolly::lighting;
 namespace camera = dolly::camera;
 namespace input = dolly::input;
 namespace overlay = dolly::overlay;
@@ -52,7 +54,8 @@ namespace quality = dolly::quality;
 
 constexpr std::uint32_t kDrawFrame = 0x822FA7F8;  // particles, world, then the 2D layer
 constexpr std::uint32_t kDrawHud = 0x822FFAB8;
-constexpr std::uint32_t kSetSpeed = 0x8222A818;
+constexpr std::uint32_t kSetSpeed = 0x8222A818;  // keeps it in kSpeed
+constexpr std::uint32_t kSpeed = 0x826E0A24;
 constexpr std::uint32_t kRunTasks = 0x821F0860, kFirstTasks = 0x8222A9E0;  // the title's own lists of work, and where the first of a frame returns to
 constexpr std::uint32_t kFrameSeconds = 0x826E6B98;  // how far the title's clock moves this frame
 
@@ -131,11 +134,6 @@ std::atomic<bool> g_adding{false};  // the window that asks for files is open, o
 bool g_flying = false;   // with the menu up, the mouse turns the camera instead of moving the pointer
 bool g_clean = false;    // nothing is drawn on the picture
 bool g_turning = false;  // the right mouse button is held in the picture
-float g_ctrl_for = 0;     // seconds Ctrl has been down
-bool g_ctrl_spent = false;  // it was for a chord
-bool g_ctrl_alone = false;  // nothing else has moved the camera since
-bool g_undo_sink = false;
-float g_ctrl_from = 0;       // how high the camera was when it began to sink
 camera::Shot g_own;      // where the free camera was left when the picture went to the path
 bool g_has_own = false;
 struct Before {          // what the cinematic or the export interrupted
@@ -302,33 +300,18 @@ void Controls(PPCContext& ctx, const window::Input& in, const overlay::Focus& fo
       else if (director::Get().playing) Execute(ctx, "play 0");
       continue;
     }
-    if (const dolly::KeyBinding* b = ui::Map().Press(pressed, flying()); b && (working || b->always)) {
-      if (e.ctrl && ui::Map().Uses(*b, pressed)) g_undo_sink = !g_ctrl_spent && g_ctrl_alone, g_ctrl_spent = true;
-      ui::Do(StageNow(ctx), b->id, e.repeat);
-    }
+    if (const dolly::KeyBinding* b = ui::Map().Press(pressed, flying()); b && (working || b->always)) ui::Do(StageNow(ctx), b->id, e.repeat);
   }
   if (g_before.on && !Showing()) EndShow(ctx);
   if (!camera::Free()) g_turning = false;
   if (g_clean && !camera::Free() && !director::Get().playing) g_clean = false, SetFree(ctx, false);  // back to plain skating
-  // Ctrl also flies down. Pressed for a chord it must not move the shot, so it counts only once it is clear that it is alone.
-  if (!in.held[VK_CONTROL]) g_ctrl_for = 0, g_ctrl_spent = false;
-  else g_ctrl_for += seconds;
   if (camera::Free() && !focus.typing && !ui::Listening()) {
     const bool all = flying();
-    const bool ctrl = !g_ctrl_spent && g_ctrl_for >= 0.2f;
     const dolly::Keymap& keys = ui::Map();
-    if (ctrl && g_ctrl_for - seconds < 0.2f) g_ctrl_from = camera::Current().position.y, g_ctrl_alone = all;
-    const auto axis = [&](const char* plus, const char* minus) { return (keys.Held(plus, in.held, all, ctrl) ? 1.f : 0.f) - (keys.Held(minus, in.held, all, ctrl) ? 1.f : 0.f); };
+    const auto axis = [&](const char* plus, const char* minus) { return (keys.Held(plus, in.held, all) ? 1.f : 0.f) - (keys.Held(minus, in.held, all) ? 1.f : 0.f); };
     fly.move = {axis("fly-right", "fly-left"), axis("fly-up", "fly-down"), axis("fly-forward", "fly-back")};
     fly.roll = axis("roll-right", "roll-left");
     fly.speed = g_fly_speed * (keys.Held("fly-fast", in.held) ? 4.f : 1.f) * (keys.Held("fly-slow", in.held) ? 0.25f : 1.f);
-  }
-  if (fly.move.x != 0 || fly.move.z != 0 || fly.move.y > 0 || ui::Map().Held("fly-down", in.held, flying(), false)) g_ctrl_alone = false;  // or it is on its way somewhere
-  // Held a little too long before the other key, it has already sunk.
-  if (std::exchange(g_undo_sink, false) && camera::Free() && g_ctrl_for >= 0.2f && g_ctrl_for < 0.8f) {
-    camera::Shot back = camera::Current();
-    back.position.y = g_ctrl_from;
-    camera::Place(back);
   }
   fly.look_x = in.look_x;
   fly.look_y = in.look_y;
@@ -373,13 +356,23 @@ void Movers(PPCContext& ctx, float seconds) {
 }
 #endif
 
+// By where the skater and the camera are that you see.
+void Light(PPCContext& ctx, bool world, float game_seconds) {
+  const director::Status now = director::Get();
+  lighting::Shown shown{now.playing, {}, camera::Current().position, game_seconds > 0 && !(now.playing && now.paused)};
+  // The take is paused for as long as it is filmed, and moved on by hand.
+  if (exporter::Now().running) shown.moving = exporter::Moving(), shown.stretch = exporter::Stretch();
+  const bool ours = world && (camera::Free() || now.playing) && (!now.playing || director::SkaterAt(ctx, shown.skater));
+  lighting::Frame(ctx, ours ? &shown : nullptr);
+}
+
 void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
   LARGE_INTEGER now;
   QueryPerformanceCounter(&now);
   const float seconds = g_last_time.QuadPart ? static_cast<float>(now.QuadPart - g_last_time.QuadPart) / g_frequency.QuadPart : 0.f;
   g_last_time = now;
   ++g_frames;
-  director::PutBack(ctx);  // in case the title drew twice without moving on
+  director::PutBack(ctx), lighting::PutBack();  // in case the title drew twice without moving on
   RunJobs(ctx);
   Lobby(ctx);
   Everybody(ctx);
@@ -401,7 +394,11 @@ void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
 #endif
   if (world) director::BeforeDraw(ctx, title, game_seconds, seconds);
   else director::Watch();
-  if (WorldSpeed() != g_applied) ApplySpeed(ctx);
+  Light(ctx, world, game_seconds);
+  // Whenever the title sets its skater up, it goes back to full speed by itself. Its own slow motion is left alone.
+  float real = g_applied;
+  guest::ReadFloat(kSpeed, real);
+  if (WorldSpeed() != g_applied || (real == 1 && g_applied != 1)) ApplySpeed(ctx);
   static double clock = 0;
   looks::Frame(ctx, director::Get().playing ? director::Get().clock : clock += seconds, world);
   int width = 0, height = 0;
@@ -420,7 +417,7 @@ void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
 // The title has just set its clock, and nothing has moved yet.
 void RunTasks(PPCContext& ctx, std::uint8_t* base) {
   if (static_cast<std::uint32_t>(ctx.lr) == kFirstTasks) {
-    director::PutBack(ctx);
+    director::PutBack(ctx), lighting::PutBack();
     if (float seconds = 0; exporter::Step(WorldSpeed(), seconds)) guest::WriteFloat(kFrameSeconds, seconds);
   }
   g_clock_hook.Original<guest::Func>()(ctx, base);
@@ -428,13 +425,16 @@ void RunTasks(PPCContext& ctx, std::uint8_t* base) {
 
 // The numbers do not belong on film.
 void DrawHud(PPCContext& ctx, std::uint8_t* base) {
-  if (!g_hide_hud && !g_before.on) g_hud_hook.Original<guest::Func>()(ctx, base);
+  if (!g_hide_hud && !g_before.on && !exporter::Framing()) return g_hud_hook.Original<guest::Func>()(ctx, base);
+  float seconds = 0;
+  guest::ReadFloat(kFrameSeconds, seconds);
+  lighting::Fade(ctx, seconds);
 }
 
 std::string Describe(PPCContext&) {
   const camera::Shot s = camera::Current();
   return Format("frame %llu free %d frozen %d hud %d speed %.3f pos %.3f %.3f %.3f ang %.5f %.5f %.5f fov %.3f", g_frames, camera::Free(), g_frozen, !g_hide_hud,
-                g_speed, s.position.x, s.position.y, s.position.z, s.angles.yaw, s.angles.pitch, s.angles.roll, s.fov) + "\n" + director::Describe();
+                g_speed, s.position.x, s.position.y, s.position.z, s.angles.yaw, s.angles.pitch, s.angles.roll, s.fov) + "\n" + director::Describe() + "\n" + lighting::Describe();
 }
 
 #ifdef DOLLY_DEV
@@ -579,7 +579,7 @@ std::string Execute(PPCContext& ctx, const std::string& line) {
   std::istringstream in(line);
   std::string word;
   in >> word;
-  if (g_lobby && (word == "rec" || word == "play" || word == "cinematic" || word == "free" || word == "fly" || word == "freeze" || word == "hide" || word == "view" || line == "export start") && line != "play 0" && line != "free 0" && line != "rec 0")
+  if (g_lobby && (word == "rec" || word == "play" || word == "cinematic" || word == "free" || word == "fly" || word == "freeze" || word == "hide" || word == "view" || line == "export start" || line == "export frame") && line != "play 0" && line != "free 0" && line != "rec 0")
     return "error: Open a take first. Dolly takes you to where it was recorded.";
   if (level::Changing() && (line == "rec 1" || word == "cinematic" || line == "export start")) return "error: The skater is still being changed. Try again in a moment.";
   if (word == "go") {
@@ -694,6 +694,7 @@ std::string Command(const std::string& line) {
       exporter::Leave();
       SetFree(ctx, false);
       director::Leave(ctx);
+      lighting::Leave(ctx);
       looks::Leave(ctx);
       quality::Leave();
       input::KeepFromGame(false);

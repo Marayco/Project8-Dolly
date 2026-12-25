@@ -6,6 +6,7 @@
 
 #include "core/roster.h"
 #include "plugin/guest.h"
+#include "plugin/values.h"
 
 namespace dolly::level {
 namespace {
@@ -13,15 +14,14 @@ namespace {
 constexpr std::uint32_t kSession = 0x82731994, kGameMode = 0x827315D4, kZoneMaps = 0x82734380, kScripts = 0x82742C2C, kStartedAs = 0x82731CB8;
 constexpr std::uint32_t kInFrontend = 0x821C6840, kChangePending = 0x822B4B68, kSkatersReady = 0x822A36D0, kDelayedBySystem = 0x822B16D0, kInNetGame = 0x822A2B28,
                         kInMultiplayer = 0x822A3320, kProfile = 0x8217C1D0, kProfileName = 0x821A2420, kElementExists = 0x82391948, kGlobalInteger = 0x82216E58, kCareerFlag = 0x822CD808;
-constexpr std::uint32_t kAllocate = 0x82091068, kConstruct = 0x82211B90, kAddChecksum = 0x82214A50, kAddInteger = 0x82214920, kEmpty = 0x82213B18, kFree = 0x82091118;
-constexpr std::uint32_t kScriptExists = 0x8220D7E0, kSpawnScript = 0x82210860, kKillScript = 0x822102C0;
+constexpr std::uint32_t kScriptExists = 0x8220D7E0, kSpawnScript = 0x82210860, kKillScript = 0x822102C0, kSendSkater = 0x821C8800;
 // ---- its names, as checksums
 constexpr std::uint32_t kLoadMainMenu = 0x99CE4D72, kLoadHouses = 0x16A10A9A, kSingleSession = 0x1CA38B5C, kZones = 0x7A354E97;
 constexpr std::uint32_t kChangingLevels = 0xE997DB9F, kDeviceChecked = 0x89680626;
 constexpr std::uint32_t kMenuWheel = 0x105A3241;
 constexpr std::uint32_t kAttractTimer = 0x71AC14A6, kDestroyMenu = 0xCA5D3848, kFirstInput = 0x848B6AD1, kSetFreeSkate = 0xC6B0BD09, kLoadSkater = 0x960CADFC, kResetMode = 0xB25EC85B,
                         kChangeLevel = 0xAB391C55, kPutOnBoard = 0x0724F527;
-constexpr std::uint32_t kNameOfSkater = 0xA1DC81F9;
+constexpr std::uint32_t kNameOfSkater = 0xA1DC81F9, kFromTheStart = 0xE740F458;
 
 std::uint32_t At(std::uint32_t address) {
   std::uint32_t v = 0;
@@ -54,33 +54,6 @@ std::uint32_t City() {
     if (const std::uint32_t map = At(node); map && At(map) == kZones) return At(map + 0x90);
   return 0;
 }
-
-// Named values for a script. The title keeps them in blocks of its own.
-class Values {
- public:
-  explicit Values(PPCContext& ctx) : ctx_(ctx), at_(guest::Call(ctx, kAllocate, {8, 1}).r3) {
-    if (at_) guest::Call(ctx_, kConstruct, {at_});
-  }
-  ~Values() {
-    if (at_) guest::Call(ctx_, kEmpty, {at_}), guest::Call(ctx_, kFree, {at_});
-  }
-  Values(const Values&) = delete;
-  Values& operator=(const Values&) = delete;
-  Values& Name(std::uint32_t name, std::uint32_t value) {
-    if (at_) guest::Call(ctx_, kAddChecksum, {at_, name, value});
-    return *this;
-  }
-  Values& Flag(std::uint32_t flag) { return Name(0, flag); }
-  Values& Number(std::uint32_t name, std::uint32_t value) {
-    if (at_) guest::Call(ctx_, kAddInteger, {at_, name, value});
-    return *this;
-  }
-  std::uint32_t at() const { return at_; }
-
- private:
-  PPCContext& ctx_;
-  std::uint32_t at_;
-};
 
 bool Is(PPCContext& ctx, std::uint32_t question) { return (guest::Call(ctx, question, {0, 0}).r3 & 0xFF) != 0; }
 std::uint32_t Global(PPCContext& ctx, std::uint32_t name) { return guest::Call(ctx, kGlobalInteger, {name, 0}).r3; }
@@ -212,8 +185,11 @@ void NextSkater(PPCContext& ctx, float seconds, std::string& problem) {
 }  // namespace
 
 Trip Step(PPCContext& ctx, float seconds, std::string& problem) {
-  if (g_swap) g_swap = Running(kPutOnBoard) ? 4 : g_swap - 1;
-  else if (g_next >= 0) NextSkater(ctx, seconds, problem);
+  if (g_swap) {
+    g_swap = Running(kPutOnBoard) ? 4 : g_swap - 1;
+    // The new body knows no movement yet, and would stand there with its arms out. The game follows with this as well.
+    if (Values v(ctx); !g_swap && !InMenu(ctx) && Is(ctx, kSkatersReady)) guest::Call(ctx, kSendSkater, {v.Flag(kFromTheStart).at(), 0});
+  } else if (g_next >= 0) NextSkater(ctx, seconds, problem);
   if (!Going()) return Trip::None;
   // A frame that took long was the game loading, not waiting.
   g_way.waited += std::min(seconds, 0.25f);

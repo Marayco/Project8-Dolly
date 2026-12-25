@@ -85,24 +85,31 @@ static void TestKeys() {
     CHECK(!m.Held("fly-forward", down, false) && !m.Held("fly-down", down, false) && m.Held("fly-down", down));
     CHECK(id({'K', false, true}, false) == "key" && id({'Z', true}, false) == "undo" && id({'S', true}, false) == "save-film");
   }
-  // Undo works while flying too, though Z alone rolls and Ctrl alone flies down.
+  // While flying, Ctrl is there to fly down with, at once and with any other key: nothing is undone or saved.
   {
     bool down[256] = {};
     down['Z'] = true;
-    CHECK(m.Held("roll-left", down) && id({'Z', true}, true) == "undo" && id({'Y', true}, true) == "redo" && id({'Z'}, true).empty());
+    CHECK(m.Held("roll-left", down) && id({'Z', true}, true).empty() && id({'Y', true}, true).empty() && id({'O', true}, true).empty() && id({'Z'}, true).empty());
     down[0x11] = true;
-    CHECK(!m.Held("roll-left", down) && !m.Held("fly-down", down));
-    CHECK(!m.Held("roll-left", down, true, false) && !m.Held("fly-down", down, true, false));  // however long Ctrl has been down
+    CHECK(m.Held("roll-left", down) && m.Held("fly-down", down));
     down['W'] = true;
     CHECK(m.Held("fly-forward", down));
-    down[0x10] = true;  // Ctrl, Shift and Z undo nothing, so they fly
+    down[0x10] = true;
     CHECK(m.Held("roll-left", down) && m.Held("fly-down", down) && m.Held("fly-fast", down));
     down['Z'] = down[0x10] = false;
     CHECK(m.Held("fly-down", down));
+    // With Ctrl free, it makes chords here too, and the other key does not fly at the same time.
+    Keymap free;
+    CHECK(free.Clear("fly-down", 0));
+    down['Z'] = true;
+    const KeyBinding* b = free.Press({'Z', true}, true);
+    CHECK(b && std::string_view(b->id) == "undo" && !free.Held("roll-left", down) && free.Held("fly-forward", down));
+    down[0x11] = false;
+    CHECK(free.Held("roll-left", down));
   }
   CHECK(id({' '}, false) == "play" && id({' '}, true).empty());                      // up while flying
   CHECK(id({'S', true}, false) == "save-film" && id({'S', true}, true).empty());     // back and down while flying
-  CHECK(id({'K', true}, true) == "palette" && id({'K'}, true) == "key" && id({'K', false, true}, true) == "key");
+  CHECK(id({'K', true}, true) == "key" && id({'K', true}, false) == "palette" && id({4, true}, true) == "place-key" && id({'P', true}, true) == "frame" && id({'K'}, true) == "key" && id({'K', false, true}, true) == "key");
   CHECK(id({4}, true) == "place-key" && id({4}, false) == "place-key" && id({4, false, true}, true) == "place-key");
   CHECK(id({0x25}, true) == "time-slower" && id({0x25}, false) == "step-back");
   CHECK(id({0xBB, false, true}, false) == "speed-up" && id({0x6D}, true) == "speed-down");

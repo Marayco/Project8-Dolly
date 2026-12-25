@@ -687,6 +687,10 @@ void ExportList(const Stage& s, const director::Status& d) {
   } else {
     Hint(((d.frames ? "Add two keys to the camera path first, or film the whole take. " + Word("key") : "Record a line first, or open one under FILES. " + Word("record")) + (d.frames ? " adds a key." : " records.")).c_str());
   }
+  Section("ONE FRAME");
+  if (Action("Export this frame", kRust)) Run(s, "export frame");
+  Hint((Word("frame") + " does it too, also while you look around. Saves what the camera sees as a PNG, without the menu.").c_str());
+  Section("FOLDER");
   if (Action("Open the Videos folder")) Run(s, "export folder");
 }
 
@@ -1198,6 +1202,7 @@ void Do(const Stage& s, std::string_view id, bool repeat) {
   } else if (is("freeze")) Run(s, s.frozen ? "freeze 0" : "freeze 1");
   else if (is("pointer")) Run(s, s.flying ? "fly 0" : "fly 1");
   else if (is("hide")) Run(s, "hide");
+  else if (is("frame")) Run(s, "export frame");
   else if (is("level")) Run(s, "level");
   else if (is("speed-up", "speed-down")) {
     if (Run(s, Format("flyspeed %.4f", std::clamp(is("speed-up") ? s.fly_speed * 1.25f : s.fly_speed / 1.25f, 0.1f, 100.f))) && !s.clean)

@@ -37,6 +37,11 @@ struct Run {
   bool was_path = true;  // looked through the camera path
   ULONGLONG started = 0;
 } g_run;
+// One picture of what is on screen now. Everything goes on meanwhile.
+struct Still {
+  bool on = false, wanted = false;
+  int held = 0;
+} g_still;
 std::string g_note, g_name;
 
 // ---- shared with the presenting thread and the writer
@@ -101,6 +106,26 @@ void Write(std::filesystem::path to, Settings settings) {
   std::error_code ignored;
   if (!g_written) std::filesystem::remove(to, ignored);
 }
+void WriteStill(std::filesystem::path to) {
+  Picture p;
+  {
+    std::unique_lock lock(g_lock);
+    g_more.wait(lock, [] { return !g_queue.empty() || g_closing; });
+    if (g_queue.empty()) return;
+    p = std::move(g_queue.front());
+    g_queue.pop_front();
+  }
+  std::string problem;
+  std::error_code ignored;
+  std::filesystem::create_directories(to.parent_path(), ignored);
+  const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+  const bool ok = WritePicture(to, p.bgra.data(), p.width, p.width, p.height, problem);
+  if (com) CoUninitialize();
+  if (!ok) std::filesystem::remove(to, ignored);  // the name was free, so this is only ever its own
+  std::lock_guard lock(g_lock);
+  if (ok) g_written = 1;
+  else g_problem = problem;
+}
 // Lets the writer finish what it has, and makes the movie whole. False when that takes longer.
 bool Finish(DWORD longest) {
   {
@@ -150,8 +175,50 @@ void SetClock(PPCContext& ctx, double at) {
 // Where the moment on hand is on the take. The shutter is open for half of a picture's time.
 double Clock(const Run& r) { return r.from + r.each * (r.picture + (g_settings.blur > 1 ? 0.5 * r.moment / g_settings.blur : 0)); }
 
+bool Ready(std::string& problem) {
+  if (!Finish(10'000)) return problem = "The last export is still being written.", false;
+  std::lock_guard lock(g_lock);
+  g_queue.clear();
+  g_closing = false;
+  g_problem.clear();
+  g_written = 0;
+  return true;
+}
+
+bool StartStill(std::string& problem) {
+  if (g_run.on) return problem = "Stop the export first.", false;
+  if (g_still.on) return true;  // one at a time
+  const std::filesystem::path folder = Folder();
+  if (folder.empty()) return problem = "The Videos folder could not be found.", false;
+  std::error_code error;
+  std::filesystem::path to;
+  for (int i = 1; to = folder / ("frame " + std::to_string(i) + ".png"), std::filesystem::exists(to, error); ++i) {}
+  if (!Ready(problem)) return false;
+  g_note.clear();
+  g_name = to.filename().string();
+  g_still = {true};
+  g_writer = std::thread(WriteStill, to);
+  return true;
+}
+void StillFrame() {
+  bool over;
+  {
+    std::lock_guard lock(g_lock);
+    if (++g_still.held > kBehind && !g_still.wanted) g_still.wanted = true, g_keep = kWanted;
+    // Nothing is presented while the window is minimised.
+    if (g_still.held > 600 && g_keep == kWanted) g_problem = "There was no picture to keep.", g_keep = kIdle;
+    over = g_written || !g_problem.empty() || g_closing;
+  }
+  if (!over || !Finish(1000)) return;
+  g_still.on = false;
+  std::lock_guard lock(g_lock);
+  g_spare.clear();
+  g_note = g_written ? "Exported " + g_name + " to Videos." : "This frame was not exported. " + g_problem;
+}
+
 bool Start(PPCContext& ctx, std::string& problem) {
   if (g_run.on) return problem = "An export is running already.", false;
+  if (g_still.on) return problem = "The last frame is still being written.", false;
   Run run;
   if (!Plan(run, problem)) return false;
   const std::filesystem::path folder = Folder();
@@ -175,17 +242,11 @@ bool Start(PPCContext& ctx, std::string& problem) {
   if (!director::Get().playing) return problem = reply.rfind("error: ", 0) == 0 ? reply.substr(7) : reply, false;
   director::Command(ctx, "pause 1", reply);
   if (!g_settings.whole) director::Command(ctx, "usepath 1", reply);
-  if (!Finish(10'000)) return problem = "The last export is still being written.", false;
-  {
-    std::lock_guard lock(g_lock);
-    g_queue.clear();
-    g_closing = false;
-    g_problem.clear();
-    g_written = 0;
-  }
+  if (!Ready(problem)) return false;
   g_note.clear();
   g_name = to.filename().string();
   run.on = run.settling = true;
+  run.held = -1;  // this frame is not drawn yet
   run.started = GetTickCount64();
   g_run = run;
   SetClock(ctx, Clock(g_run));
@@ -234,7 +295,20 @@ void OpenFolder() {
   std::filesystem::create_directories(folder, ignored);
   director::OpenFolder(folder);
 }
-void Leave() { End(nullptr, "The export was stopped."); }
+bool Framing() { return g_still.on && !(g_still.wanted && g_keep != kWanted); }
+bool Moving() { return g_run.on && (g_run.picture || g_run.moment); }
+float Stretch() {
+  if (!g_run.on || g_run.picture < 3) return 7.f * g_settings.blur * g_settings.fps / 60;
+  return static_cast<float>((GetTickCount64() - g_run.started) / 1000.0 / g_run.picture * g_settings.fps);
+}
+void Leave() {
+  End(nullptr, "The export was stopped.");
+  // A picture that is being written gets finished, and one that has not come yet does not come any more.
+  if (g_still.on) {
+    while (!Finish(60'000)) {}
+    g_still.on = false;
+  }
+}
 void Closing() { Finish(10'000); }
 
 bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
@@ -245,6 +319,7 @@ bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
   int n = 0;
   if (sub == "start") Start(ctx, problem);
   else if (sub == "stop") End(&ctx, "The export was stopped.");
+  else if (sub == "frame") StartStill(problem);
   else if (sub == "folder") OpenFolder();
   else if (sub == "show") {
   } else if (g_run.on) problem = "Stop the export first.";
@@ -257,7 +332,7 @@ bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
   } else if (sub == "pictures" || sub == "whole") {
     if (in >> n) (sub == "pictures" ? g_settings.pictures : g_settings.whole) = n != 0;
     else problem = "say 0 or 1";
-  } else problem = "export start, stop, fps, blur, pictures, whole or show";
+  } else problem = "export start, stop, frame, fps, blur, pictures, whole or show";
   const Status s = Now();
   char text[256];
   std::snprintf(text, sizeof text, "export %s %d of %d fps %d blur %d pictures %d whole %d %s", s.running ? "running" : "idle", s.done, s.all, g_settings.fps, g_settings.blur, g_settings.pictures, g_settings.whole, s.note.c_str());
@@ -266,6 +341,7 @@ bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
 }
 
 void Frame(PPCContext& ctx) {
+  if (g_still.on) StillFrame();
   Run& r = g_run;
   if (!r.on) return;
   {
