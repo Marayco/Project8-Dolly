@@ -73,7 +73,7 @@ int Load(DWORD pid) {
   GetModuleFileNameW(nullptr, self, MAX_PATH);
   const std::wstring dll = std::filesystem::path(self).replace_filename(L"dolly.dll").wstring();
   if (!std::filesystem::exists(dll)) return Fail("dolly.dll is missing from this folder.");
-  const HANDLE game = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);
+  const HANDLE game = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pid);
   if (!game && GetLastError() == ERROR_ACCESS_DENIED) return Fail("Windows does not let Dolly into the game. It probably runs as administrator: start it normally, or start Dolly as administrator too.");
   if (!game) return Fail("Dolly could not open the game.");
   wchar_t exe[MAX_PATH];

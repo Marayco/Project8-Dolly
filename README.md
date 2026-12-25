@@ -42,7 +42,7 @@ Start the game and run `Project8Dolly.exe`. Or let Dolly start the game for you,
 .\Project8Dolly.exe --game "C:\path\to\Project8Native"
 ```
 
-Finer shadows, and ground and walls that stay sharp at a slant, only work when Dolly starts the game.
+The folder is the one with `thps_p8.exe` in it. Finer shadows, and ground and walls that stay sharp at a slant, only work when Dolly starts the game.
 
 1. Go into a level and press **F6** to record a line, and **F6** again to end it. The recording is saved by itself.
 2. Press **F8** to open Dolly. Your takes are under Files.
@@ -51,7 +51,7 @@ Finer shadows, and ground and walls that stay sharp at a slant, only work when D
 
 The sign at the top of the menu says whether your take, path and look are saved. **Ctrl+S** saves what isn't.
 
-If F8 does nothing, `dolly.log` next to `dolly.dll` says why.
+The game shows a short note when Dolly is ready. If it doesn't come and F8 does nothing, `dolly.log` next to `dolly.dll` says why.
 
 The High quality preset is on from the first start, and it stays on while you skate with Dolly closed. If the game gets too slow, go to Quality and set Picture to Game's own.
 
