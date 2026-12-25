@@ -42,24 +42,31 @@ vec3 Lit(vec2 at, float circle) {
   return c * (1.0 + k.lights * 5.0 * smoothstep(1.2, 5.0, max(c.r, max(c.g, c.b))) * smoothstep(2.0, 8.0, circle / k.scale));
 }
 
+// The samples lie on a sunflower spiral (H. Vogel, 1979), so each stands for a piece of the same size. What the pixel's own circle
+// gathers is kept apart from what reaches it from further out. The second lies over the first, as thick as its circle is thin.
 void main() {
-  const float here = Near(uv), own = Circle(here);
-  vec3 sum = Lit(uv, own);
-  float count = 1.0, angle = 0.0, reached = 0.0;
-  if (k.shape > 2.5 && own > 4.0 * k.scale) sum *= 0.25, count = 0.25;
-  for (float radius = sqrt(k.grow); radius < k.limit; radius += k.grow / radius) {
-    angle += 2.39996323;
-    const vec2 to = vec2(cos(angle), sin(angle)) * radius;
-    const vec2 at = uv + to * k.texel;
-    const float there = Near(at);
-    float circle = Circle(there);
-    if (there < here) circle = min(circle, own * 2.0);  // what lies behind does not spill over a sharp edge
-    const float reach = Reach(to, radius), hit = smoothstep(reach - 0.5, reach + 0.5, circle);
+  const mat2 turn = mat2(-0.73736888, 0.67549029, -0.67549029, -0.73736888);  // the golden angle
+  const float here = Near(uv), own = Circle(here), piece = 2.0 * k.grow;
+  const bool ring = k.shape > 2.5;
+  vec4 mine = vec4(Lit(uv, own), 1.0) * (ring && own > 4.0 * k.scale ? 0.25 : 1.0), over = vec4(0.0);
+  const int samples = int(k.limit * k.limit / piece);
+  vec2 way = vec2(1.0, 0.0);
+  for (int i = 1; i <= samples; ++i) {
+    way = turn * way;
+    const float radius = sqrt(piece * float(i));
+    const vec2 to = way * radius, at = uv + to * k.texel;
+    const float there = Near(at), reach = Reach(to, radius);
+    // What lies behind is seen through this pixel's circle, so it cannot spread further than that.
+    const float circle = there < here ? min(Circle(there), own) : Circle(there);
+    float share = clamp(circle - reach + 0.5, 0.0, 1.0);
+    if (share == 0.0) continue;
     // An old mirror lens leaves out the middle.
-    const float weight = k.shape > 2.5 ? mix(0.25, 1.0, smoothstep(0.45, 0.75, radius / max(circle, 1.0))) : 1.0;
-    sum += mix(sum / count, Lit(at, circle), hit) * weight;
-    reached += hit * weight;
-    count += weight;
+    if (ring) share *= mix(0.25, 1.0, smoothstep(0.45, 0.75, radius / max(circle, 1.0)));
+    const vec4 c = vec4(Lit(at, circle), 1.0) * share;
+    const float within = clamp(own - reach + 0.5, 0.0, 1.0);
+    mine += c * within;
+    over += c * (1.0 - within) * min(piece / (circle * circle), 1.0);
   }
-  light = vec4(sum / count, clamp(max((own - 0.5) / k.space, reached / count * 4.0), 0.0, 1.0));
+  const float thick = min(over.a, 1.0);
+  light = vec4(mix(mine.rgb / mine.a, over.rgb / max(over.a, 1e-5), thick), clamp(max((own - 0.5) / k.space, thick * 4.0), 0.0, 1.0));
 }
