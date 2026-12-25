@@ -37,6 +37,11 @@ class Take {
 
   bool Save(const std::filesystem::path& file, std::string& problem) const;  // replaces the file only once it is complete
   bool Load(const std::filesystem::path& file, std::string& problem);        // leaves the take alone when it fails
+  struct Label {
+    double seconds = 0;
+    std::string place;
+  };
+  static bool Peek(const std::filesystem::path& file, Label& out);  // reads only what a list of takes shows
 
  private:
   std::size_t stride() const { return 3 + 9 + 1 + parts_ * 12; }

@@ -25,6 +25,7 @@
 #include "plugin/exporter.h"
 #include "plugin/guest.h"
 #include "plugin/input.h"
+#include "plugin/level.h"
 #include "plugin/looks.h"
 #include "plugin/overlay.h"
 #include "plugin/pipe.h"
@@ -36,6 +37,7 @@
 
 namespace {
 namespace guest = dolly::guest;
+namespace level = dolly::level;
 namespace camera = dolly::camera;
 namespace input = dolly::input;
 namespace overlay = dolly::overlay;
@@ -117,6 +119,8 @@ kinhook::hooks::InlineHook g_draw_hook, g_hud_hook, g_clock_hook;
 bool g_hide_hud = false, g_frozen = false;
 float g_speed = 1, g_fly_speed = 6;
 bool g_menu = false;
+bool g_lobby = false;    // the game is in its own main menu
+std::atomic<bool> g_adding{false};  // the window that asks for files is open, on a thread of its own
 bool g_flying = false;   // with the menu up, the mouse turns the camera instead of moving the pointer
 bool g_clean = false;    // nothing is drawn on the picture
 bool g_turning = false;  // the right mouse button is held in the picture
@@ -155,6 +159,8 @@ void SetFree(PPCContext& ctx, bool on) {
 }
 
 std::string Execute(PPCContext& ctx, const std::string& line);
+void Lobby(PPCContext& ctx);
+void Travel(PPCContext& ctx, float seconds);
 void Hide() {
   g_menu = g_flying = g_turning = false;
   ui::Closed();
@@ -167,7 +173,7 @@ void SetMenu(PPCContext& ctx, bool on) {
   g_flying = false;
   if (on && window::PointerLocked()) ui::Say("The game holds the mouse. Turn off mouse control in its launcher to use the menu.");
   g_clean = g_turning = g_has_own = false;
-  SetFree(ctx, on);
+  SetFree(ctx, on && !g_lobby);
 }
 // Opened over the cinematic, the menu stays with the moment on screen.
 void StayHere(PPCContext& ctx) {
@@ -225,6 +231,7 @@ ui::Stage StageNow(PPCContext& ctx) {
   s.flying = g_menu && g_flying && camera::Free();
   s.looking = g_turning;
   s.clean = g_clean;
+  s.lobby = g_lobby;
   s.speed = g_speed;
   s.fly_speed = g_fly_speed;
   s.run = [&ctx](const std::string& line) { return Execute(ctx, line); };
@@ -255,6 +262,7 @@ void Controls(PPCContext& ctx, const window::Input& in, const overlay::Focus& fo
     if (e.type == window::Event::kButton && e.code == 1) {
       g_turning = e.down && (g_menu ? !looking() && !focus.mouse : camera::Free());
       if (g_turning) g_flying = false;
+      if (g_lobby) g_turning = false;
       if (g_turning && !camera::Free()) SetFree(ctx, true);
     }
     // A click means they want the pointer.
@@ -362,18 +370,20 @@ void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
   ++g_frames;
   director::PutBack(ctx);  // in case the title drew twice without moving on
   RunJobs(ctx);
+  Lobby(ctx);
   const window::Input in = window::Take();
   const bool signs = ui::HasSigns() || exporter::Now().running;
   const overlay::Focus focus = overlay::Frame(in, seconds, g_menu || signs, [&](float scale) { ui::Draw(StageNow(ctx), scale); });
   Controls(ctx, in, focus, seconds);
   ui::Frame(StageNow(ctx));
   g_history.Watch(looks::Get(), director::Get().path->steps(), focus.held);
-  input::KeepFromGame(director::WantsPad());
+  input::KeepFromGame(director::WantsPad() || level::Going());
   camera::Shot title;
   float game_seconds = 0;
   guest::ReadFloat(kFrameSeconds, game_seconds);
   const bool world = camera::Observe(title);
   exporter::Frame(ctx);
+  Travel(ctx, seconds);
 #ifdef DOLLY_DEV
   Movers(ctx, seconds);
 #endif
@@ -469,11 +479,78 @@ std::string StepBack(PPCContext& ctx, bool back) {
   return std::string(back ? "note: Undone: " : "note: Done again: ") + what + (whole ? "." : ", without its colour table, which could not be read.");
 }
 
+// ---- between the game's main menu and its levels
+// Leaving a level by the game's own menu leaves nothing to film, and nobody to play the take with.
+void Lobby(PPCContext& ctx) {
+  const bool now = level::InMenu(ctx);
+  if (now == std::exchange(g_lobby, now)) return;
+  if (!now) return;
+  if (exporter::Now().running) Execute(ctx, "export stop");
+  g_before.on = false;
+  director::Stop();
+  g_clean = g_flying = g_turning = g_has_own = false;
+  SetFree(ctx, false);
+}
+
+std::string Go(PPCContext& ctx, const std::string& take) {
+  std::string reply, problem;
+  const std::string place = director::About(take).place;
+  // The take on screen stays when there is no way to go.
+  if (!level::Go(ctx, place, problem, true)) return "error: " + problem;
+  if (director::Get().playing) director::Command(ctx, "play 0", reply);
+  if (!director::Command(ctx, "take load " + take, reply) || reply.rfind("error: ", 0) == 0) return reply;
+  if (!level::Go(ctx, place, problem)) return "error: " + problem;
+  Hide();
+  SetFree(ctx, false);
+  return "note: " + (place.empty() ? std::string("This take does not say where it was recorded. Going to Suburbia, where Free Skate starts.") : "Going to " + director::Spoken(place) + ".");
+}
+
+void Travel(PPCContext& ctx, float seconds) {
+  std::string problem;
+  switch (level::Step(ctx, seconds, problem)) {
+    case level::Trip::There:
+      Lobby(ctx);
+      SetMenu(ctx, true);
+      // The way it was filmed first; the right mouse button flies on from there.
+      if (ui::Run(StageNow(ctx), "play 1")) SetView(ctx, false);
+      break;
+    case level::Trip::Failed: ui::Say(problem); break;
+    default: break;
+  }
+}
+
 // One command, on the title's thread: from the menu, a key or the pipe.
 std::string Execute(PPCContext& ctx, const std::string& line) {
   std::istringstream in(line);
   std::string word;
   in >> word;
+  if (g_lobby && (word == "rec" || word == "play" || word == "cinematic" || word == "free" || word == "fly" || word == "freeze" || word == "hide" || word == "view" || line == "export start") && line != "play 0" && line != "free 0" && line != "rec 0")
+    return "error: Open a take first. Dolly takes you to where it was recorded.";
+  if (word == "go") {
+    std::string take;
+    std::getline(in >> std::ws, take);
+    return Go(ctx, take);
+  }
+  if (word == "add") {
+    if (g_adding.exchange(true)) return "error: The window for that is open already.";
+    const HANDLE thread = CreateThread(nullptr, 0, [](void* window) -> DWORD {
+      const std::string said = director::AddFiles(window);
+      auto job = std::make_shared<Job>();
+      job->run = [said](PPCContext&) {
+        if (!said.empty()) ui::Say(said);
+        return std::string();
+      };
+      {
+        std::lock_guard lock(g_jobs_lock);
+        g_jobs.push_back(job);
+      }
+      g_adding = false;
+      return 0;
+    }, GetForegroundWindow(), 0, nullptr);
+    if (thread) CloseHandle(thread);
+    else g_adding = false;
+    return Describe(ctx);
+  }
   if (word == "state") return Describe(ctx);
   if (word == "undo" || word == "redo") return StepBack(ctx, word == "undo");
   if (word == "free" || word == "freeze" || word == "hud" || word == "menu") {
@@ -552,6 +629,7 @@ std::string Command(const std::string& line) {
   std::string word;
   in >> word;
   if (word == "unload") {
+    if (g_adding) return "error: Close the window that asks for files first.";
     const std::string left = OnTitleThread([](PPCContext& ctx) {
       exporter::Leave();
       SetFree(ctx, false);

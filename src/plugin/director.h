@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "core/path.h"
+#include "core/take.h"
 #include "plugin/camera.h"
 #include "plugin/ppc.h"
 
@@ -23,6 +24,8 @@ struct Status {
 Status Get();
 std::filesystem::path Folder();  // the user's own Dolly folder
 void OpenFolder(const std::filesystem::path& folder);  // in Windows
+Take::Label About(const std::string& take);  // a saved one, for the list
+std::string Spoken(std::string place);        // "Z_Houses" as people say it
 std::vector<std::string> Names(const char* folder);  // saved "takes", "paths" or "looks", or the "luts" someone put there
 // The file for a name typed by hand. Makes the folder.
 bool FileFor(const char* folder, const std::string& name, std::filesystem::path& out, std::string& problem);
@@ -33,6 +36,10 @@ bool SkaterAt(PPCContext& ctx, Vec3& out);
 // How far away the path wants the picture sharp, when the path is what is shown and some of its keys say so. The others use the usual.
 bool PathFocus(float usual, float& out);
 
+void Stop();  // without a word: the level was left on purpose
+// Asks for files somebody sent, and copies them to where Dolly keeps its own. Takes as long as the person does, so not on the title's
+// thread. Says what happened; nothing when they thought better of it.
+std::string AddFiles(void* window);
 // Stops when the level was left. A recording is kept, as however it ends. False when it did.
 bool Watch();
 // Around one drawn frame. game_seconds is how far the title's clock moved, real_seconds how far ours did.

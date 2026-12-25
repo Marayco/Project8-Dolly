@@ -9,6 +9,7 @@ struct Stage {
   bool open = false;    // the menu is up; otherwise only small signs are drawn
   bool flying = false;  // the mouse turns the camera, so the menu only shows
   bool looking = false; // the right mouse button turns the camera for a moment
+  bool lobby = false;   // the game is in its own main menu: there is nobody to film, only files to look after
   bool clean = false;   // nothing but news belongs on the picture
   bool frozen = false, hud = true;
   float speed = 1;      // of the game

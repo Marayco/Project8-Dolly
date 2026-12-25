@@ -1,6 +1,7 @@
 #include "core/take.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 
@@ -118,6 +119,34 @@ bool Take::Save(const std::filesystem::path& file, std::string& problem) const {
   return !error;
 }
 
+namespace {
+// What is not a plain name is no name.
+std::string PlaceFrom(const char* bytes) {
+  const std::string place(bytes, strnlen(bytes, kPlace));
+  return std::all_of(place.begin(), place.end(), [](char c) { return c >= 32 && c < 127; }) ? place : std::string{};
+}
+bool Ours(const Header& h) { return !std::memcmp(h.magic, kMagic, 8) && h.version >= 2 && h.version <= 4 && h.parts && h.parts <= kMaxParts && h.frames && h.frames <= kMaxFrames; }
+}  // namespace
+
+bool Take::Peek(const std::filesystem::path& file, Label& out) {
+  std::ifstream in(file, std::ios::binary);
+  Header h{};
+  if (!in.read(reinterpret_cast<char*>(&h), sizeof h) || !Ours(h)) return false;
+  Take shape;
+  shape.parts_ = h.parts;
+  Label next;
+  in.seekg(static_cast<std::streamoff>(sizeof h + (h.frames - 1) * sizeof(double)));
+  if (!in.read(reinterpret_cast<char*>(&next.seconds), sizeof(double)) || !std::isfinite(next.seconds)) return false;
+  if (h.version == 4) {
+    char place[kPlace];
+    in.seekg(static_cast<std::streamoff>(h.frames * shape.stride() * sizeof(float)), std::ios::cur);
+    if (!in.read(place, kPlace)) return false;
+    next.place = PlaceFrom(place);
+  }
+  out = std::move(next);
+  return true;
+}
+
 bool Take::Load(const std::filesystem::path& file, std::string& problem) {
   std::ifstream in(file, std::ios::binary | std::ios::ate);
   problem = "The take could not be opened.";
@@ -127,7 +156,7 @@ bool Take::Load(const std::filesystem::path& file, std::string& problem) {
   Header h{};
   in.read(reinterpret_cast<char*>(&h), sizeof h);
   problem = "This is not a Dolly take, or it is from another version of Dolly.";
-  if (!in || std::memcmp(h.magic, kMagic, 8) || h.version < 2 || h.version > 4 || !h.parts || h.parts > kMaxParts || !h.frames || h.frames > kMaxFrames) return false;
+  if (!in || !Ours(h)) return false;
   Take next;
   next.skeleton = h.skeleton;
   next.parts_ = h.parts;
@@ -146,9 +175,7 @@ bool Take::Load(const std::filesystem::path& file, std::string& problem) {
     in.read(others.data(), static_cast<std::streamsize>(others.size()));
     if (!in || others.size() < before + h.frames || !next.cast.Load(others.data() + before + h.frames, others.size() - before - h.frames)) return false;
     std::copy_n(others.begin() + before, h.frames, next.marks_.begin());
-    next.place = others.substr(0, before);
-    next.place.resize(std::strlen(next.place.c_str()));  // the rest is zeros
-    if (!std::all_of(next.place.begin(), next.place.end(), [](char c) { return c >= 32 && c < 127; })) next.place.clear();
+    if (before) next.place = PlaceFrom(others.data());
     next.peopled = true;
   }
   if (!in || next.times_[0] != 0) return false;

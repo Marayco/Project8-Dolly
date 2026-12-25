@@ -9,7 +9,7 @@ target_include_directories(dolly_core PUBLIC src)
 target_link_libraries(dolly_core PUBLIC bcrypt)
 target_compile_options(dolly_core PUBLIC /W4 /wd4324 /utf-8)
 add_library(dolly SHARED 
-  src/plugin/plugin.cpp src/plugin/body.cpp src/plugin/crowd.cpp src/plugin/guest.cpp src/plugin/input.cpp src/plugin/camera.cpp src/plugin/pipe.cpp
+  src/plugin/plugin.cpp src/plugin/body.cpp src/plugin/crowd.cpp src/plugin/guest.cpp src/plugin/input.cpp src/plugin/level.cpp src/plugin/camera.cpp src/plugin/pipe.cpp
   src/plugin/skater.cpp src/plugin/director.cpp src/plugin/window.cpp src/plugin/overlay.cpp src/plugin/effects.cpp src/plugin/shadows.cpp src/plugin/looks.cpp src/plugin/world.cpp src/plugin/exporter.cpp src/plugin/quality.cpp src/ui/art.cpp src/ui/style.cpp src/ui/rows.cpp src/ui/keys.cpp src/ui/menu.cpp)
 add_library(imgui STATIC third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
   third_party/imgui/imgui_widgets.cpp third_party/imgui/backends/imgui_impl_vulkan.cpp)
@@ -24,7 +24,7 @@ if(DOLLY_DEV)
   target_link_libraries(menu_preview PRIVATE dolly_core imgui)
   target_compile_definitions(menu_preview PRIVATE UNICODE NOMINMAX)
 endif()
-target_link_libraries(dolly PRIVATE dolly_core kinhook::kinhook imgui)
+target_link_libraries(dolly PRIVATE dolly_core kinhook::kinhook imgui comdlg32)
 target_compile_definitions(dolly PRIVATE UNICODE NOMINMAX)
 target_compile_options(dolly PRIVATE /MP4)
 add_executable(Project8Dolly src/launcher/main.cpp)

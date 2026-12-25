@@ -1,11 +1,14 @@
 #include "plugin/director.h"
 
 #include <windows.h>
+#include <commdlg.h>
 #include <shlobj.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -15,6 +18,7 @@
 #include "core/take.h"
 #include "plugin/crowd.h"
 #include "plugin/guest.h"
+#include "plugin/level.h"
 #include "plugin/looks.h"
 #include "plugin/skater.h"
 
@@ -31,20 +35,6 @@ std::string g_note;
 
 camera::Shot ToShot(Vec3 eye, const Basis& view, float fov) { return {eye, ToAngles(view), fov}; }
 
-// The part of town the title says it is in, "Z_Houses" for one.
-constexpr std::uint32_t kPlaceName = 0x82731CB8;
-std::string Place() {
-  char name[33] = {};
-  if (!guest::Read(kPlaceName, name, 32)) return {};
-  const std::string place = name;
-  return std::all_of(place.begin(), place.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == ' '; }) ? place : std::string{};
-}
-std::string Spoken(std::string place) {
-  if (place.rfind("Z_", 0) == 0 || place.rfind("z_", 0) == 0) place.erase(0, 2);
-  std::replace(place.begin(), place.end(), '_', ' ');
-  return place;
-}
-
 bool StartRecording(PPCContext& ctx, std::string& problem) {
   if (g_playing) {
     problem = "Stop playback before recording.";
@@ -54,7 +44,7 @@ bool StartRecording(PPCContext& ctx, std::string& problem) {
   g_take.Clear();
   g_take.skeleton = skater::Skeleton();
   g_take.board = skater::Board();
-  g_take.place = Place();
+  g_take.place = level::Here();
   g_clock = 0;
   g_recording = true;
   crowd::StartRecording();
@@ -106,6 +96,16 @@ bool ParseEase(const std::string& word, Ease& out) {
 }
 }  // namespace
 
+std::string Spoken(std::string place) {
+  constexpr const char* names[][2] = {{"z_houses", "Suburbia"}, {"z_cretepark", "Skate Park"}, {"z_shops", "Main Street"}, {"z_center", "Capitol"}, {"z_citypark", "City Park"}, {"z_ghetto", "Slums"},
+                                      {"z_funpark", "Fun Park"}, {"z_cartoon", "Fun Park"}, {"z_factory", "Factory"}, {"z_parking", "Hill Top"}, {"z_inschool", "School"}, {"z_outschool", "School"}};
+  for (const auto& n : names)
+    if (!_stricmp(place.c_str(), n[0])) return n[1];
+  if (place.rfind("Z_", 0) == 0 || place.rfind("z_", 0) == 0) place.erase(0, 2);
+  std::replace(place.begin(), place.end(), '_', ' ');
+  return place;
+}
+
 std::string Describe() {
   char text[512];
   std::snprintf(text, sizeof text, "%s clock %.4f length %.4f frames %zu parts %zu mb %.1f rate %.3f paused %d loop %d path %d keys %zu aim %s frame %s%s%s",
@@ -141,8 +141,9 @@ void OpenFolder(const std::filesystem::path& folder) {
 
 // Files live in the user's own data folder, under plain names.
 bool FileFor(const char* folder, const std::string& name, std::filesystem::path& out, std::string& problem) {
-  const auto good = [](unsigned char c) { return std::isalnum(c) || c == ' ' || c == '-' || c == '_'; };
-  if (name.empty() || name.size() > 64 || !std::all_of(name.begin(), name.end(), good) || name.front() == ' ' || name.back() == ' ') {
+  // Whatever Windows takes as a plain name: files from other people have brackets and dots in theirs.
+  const auto good = [](unsigned char c) { return c >= 32 && c < 127 && !std::strchr("\\/:*?\"<>|", c); };
+  if (name.empty() || name.size() > 120 || !std::all_of(name.begin(), name.end(), good) || name.front() == ' ' || name.front() == '.' || name.back() == ' ' || name.back() == '.') {
     problem = "Use a name of letters, numbers, spaces, - and _.";
     return false;
   }
@@ -168,6 +169,60 @@ bool Discard(const std::filesystem::path& file) {
   op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
   std::error_code error;
   return !SHFileOperationW(&op) && !op.fAnyOperationsAborted && !std::filesystem::exists(file, error);
+}
+
+Take::Label About(const std::string& take) {
+  Take::Label label;
+  std::filesystem::path file;
+  std::string problem;
+  if (FileFor("takes", take, file, problem)) Take::Peek(file, label);
+  return label;
+}
+
+std::string AddFiles(void* window) {
+  std::vector<wchar_t> picked(32768);
+  OPENFILENAMEW ask{};
+  ask.lStructSize = sizeof ask;
+  ask.hwndOwner = static_cast<HWND>(window);
+  ask.lpstrFilter = L"Dolly files\0*.take;*.path;*.look;*.cube\0";
+  ask.lpstrTitle = L"Add files to Dolly";
+  ask.lpstrFile = picked.data();
+  ask.nMaxFile = static_cast<DWORD>(picked.size());
+  ask.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT;
+  if (!GetOpenFileNameW(&ask)) return {};
+  // One file with its folder, or the folder and then the names.
+  std::vector<std::filesystem::path> files;
+  const std::filesystem::path first = picked.data();
+  for (const wchar_t* next = picked.data() + first.native().size() + 1; *next; next += std::wcslen(next) + 1) files.push_back(first / next);
+  if (files.empty()) files.push_back(first);
+  int added = 0;
+  std::string last, refused;
+  for (const std::filesystem::path& from : files) {
+    std::string name, problem;
+    for (const wchar_t c : from.stem().wstring()) name += c < 128 && (std::isalnum(static_cast<int>(c)) || c == L' ' || c == L'-' || c == L'_') ? static_cast<char>(c) : '_';
+    name = name.substr(0, 60);
+    while (!name.empty() && name.front() == ' ') name.erase(0, 1);
+    while (!name.empty() && name.back() == ' ') name.pop_back();
+    if (name.empty()) name = "file";
+    const char* folder = nullptr;
+    for (const char* f : {"takes", "paths", "looks", "luts"})
+      if (!_wcsicmp(from.extension().c_str(), std::filesystem::path(Ending(f)).c_str())) folder = f;
+    std::filesystem::path to;
+    std::error_code error;
+    Take::Label label;
+    bool ok = folder && (std::string_view(folder) != "takes" || Take::Peek(from, label));
+    for (int i = 1; ok && i < 1000; ++i) {
+      last = i == 1 ? name : name + " " + std::to_string(i);
+      ok = FileFor(folder, last, to, problem);
+      // Never over one that is there.
+      if (ok && std::filesystem::copy_file(from, to, std::filesystem::copy_options::none, error)) break;
+      if (ok && !std::filesystem::exists(to)) ok = false;
+    }
+    if (ok) ++added;
+    else refused = name;
+  }
+  if (!refused.empty()) return "\"" + refused + "\" could not be added. It is not a Dolly file, or it is damaged.";
+  return added == 1 ? "Added " + last + "." : "Added " + std::to_string(added) + " files.";
 }
 
 bool WriteFile(const std::filesystem::path& file, const std::string& text) {
@@ -250,8 +305,8 @@ bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
     if (!number(n)) problem = "say play 0 or 1";
     else if (n) {
       if (ok = StartPlayback(ctx, problem); ok)
-        if (const std::string here = Place(); !g_take.place.empty() && !here.empty() && here != g_take.place)
-          return reply = "note: This take is from " + Spoken(g_take.place) + ", and you are in " + Spoken(here) + ". Go there if the place looks empty.", true;
+        if (const std::string here = level::Here(); !g_take.place.empty() && !here.empty() && Spoken(here) != Spoken(g_take.place))
+          return reply = "note: This take is from " + Spoken(g_take.place) + ", and you are in " + Spoken(here) + ". If the place looks empty, open it from the main menu, and Dolly takes you there.", true;
     } else g_playing = false;
   } else if (word == "cinematic") {
     // Whoever starts it puts the free camera away, and takes the picture back when it ends.
@@ -384,6 +439,11 @@ bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
 
 
 bool WantsPad() { return g_playing; }
+
+void Stop() {
+  if (!g_recording && !g_playing) return;
+  g_recording = g_playing = g_cinematic = false;
+}
 
 bool Watch() {
   if ((!g_recording && !g_playing) || skater::Alive()) return true;

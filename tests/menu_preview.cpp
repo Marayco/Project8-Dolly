@@ -35,6 +35,8 @@ void Place(const Shot& s) { g_shot = s; }
 }  // namespace dolly::camera
 namespace dolly::director {
 Status Get() { return g_status; }
+Take::Label About(const std::string& take) { return take == "take 1" ? Take::Label{74.8, ""} : take == "school rail" ? Take::Label{12.3, "School"} : Take::Label{41, "Slums"}; }
+std::string Spoken(std::string place) { return place; }
 std::vector<std::string> Names(const char* folder) {
   if (folder[0] == 't') return {"school rail", "slums long line", "take 1"};
   return {"low chase", "path 1"};
@@ -163,6 +165,7 @@ int main(int argc, char** argv) {
   stage.open = !has("closed");
   stage.flying = has("fly");
   stage.frozen = has("frozen");
+  stage.lobby = has("lobby");
   stage.run = [](const std::string&) { return std::string("ok"); };
   if (has("focus")) g_look.focus = true, g_look.on_skater = false, g_look.distance = 3.2f, g_look.aperture = 2, g_look.exposure = 0.4f, g_look.contrast = 0.2f, g_look.lut = "low chase", g_look.bars = 2.39f;
   if (has("exporting")) dolly::exporter::g_now = {true, 214, 630, 48.4, "", ""};

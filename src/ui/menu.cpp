@@ -486,6 +486,7 @@ bool Throw(const Stage& s, Shelf& f, const std::string& name) {
   return g_refresh = true;
 }
 
+std::vector<Take::Label> g_labels;  // of the takes, in the order of their names
 constexpr int kThrow = 1 << 20;  // asked about, together with the row
 void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_save) {
   ImGui::PushID(f.word);
@@ -496,7 +497,8 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
   const bool take = &f == &g_takes, unsaved = &f != &g_paths && Unsaved(d, f);  // a path can be had back with undo
   bool save = false;
   Section(f.title);
-  {
+  // In the main menu there is something to save only when it was brought along.
+  if (!s.lobby || (can_save && Unsaved(d, f))) {
     const Row r = Strip("name", false, false);
     const ImVec2 back = ImGui::GetCursorScreenPos();
     Label(r, "Name");
@@ -532,6 +534,7 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
       g_refresh = true;
     }
   }
+  if (s.lobby && f.names.empty()) Hint(take ? "None yet. Record a line while you skate, or add a take somebody sent you." : "None yet.");
   for (int i = 0; i < static_cast<int>(f.names.size()); ++i) {
     ImGui::PushID(i);
     const bool asked = f.asked == i;
@@ -555,7 +558,14 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
       if (r.hovered || over || now) Write(r.list, left + w / 2, r.middle, kText * g, now ? kLight : over ? kRed : IM_COL32(0, 34, 46, 120), "Delete", Align::Middle);
       if (over) r.hovered = false;
     }
-    r.list->PushClipRect(r.a, {r.b.x - (asked ? 0 : 182) * g, r.b.y}, true);
+    float room = asked ? 0 : 182 * g;
+    if (s.lobby && take && !asked && i < static_cast<int>(g_labels.size())) {
+      const Take::Label& about = g_labels[i];
+      const std::string where = (about.place.empty() ? "" : director::Spoken(about.place) + "   ") + Format("%d:%02d", static_cast<int>(about.seconds) / 60, static_cast<int>(about.seconds) % 60);
+      Write(r.list, r.b.x - room, r.middle, 0.9f * kText * g, now ? kSkyBlue : IM_COL32(0, 34, 46, 170), where, Align::Right);
+      room += Width(0.9f * kText * g, where) + 14 * g;
+    }
+    r.list->PushClipRect(r.a, {r.b.x - room, r.b.y}, true);
     Label(r, asked ? take ? "The take on screen is not saved. Open anyway?" : "The look on screen is not saved. Open anyway?" : f.names[i].c_str(), asked || now ? kLight : kInk);
     r.list->PopClipRect();
     if (!asked) Write(r.list, r.b.x - kInset * g, r.middle, kText * g, now ? kLight : r.hovered ? kRed : IM_COL32(0, 34, 46, 120), now ? "Opened" : "Open", Align::Right);
@@ -563,6 +573,14 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
       if (unsaved && !asked) {
         ask(i);
       } else if (asked && !sure) {
+      } else if (take && s.lobby) {
+        f.asked = -2;
+        if (Run(s, "go " + f.names[i])) {
+          std::snprintf(f.name, sizeof f.name, "%s", f.names[i].c_str());
+          f.open = f.names[i];
+          g_key = -1;
+          Kept(director::Get(), f);
+        }
       } else if (&f == &g_paths) {
         const Opened before{&f, TextOf(f), f.open, g_kept_path};
         if (Run(s, "path load " + f.names[i])) {
@@ -586,14 +604,25 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
 }
 void Refresh() {
   if (!std::exchange(g_refresh, false)) return;
+  const std::vector<std::string> before[] = {g_takes.names, g_paths.names, g_looks.names};
+  g_labels.clear();
   g_luts = director::Names("luts"), g_takes.names = director::Names("takes"), g_paths.names = director::Names("paths"), g_looks.names = director::Names("looks");
+  // A row that was asked about may be another one now.
+  if (before[0] != g_takes.names) g_takes.asked = -2;
+  if (before[1] != g_paths.names) g_paths.asked = -2;
+  if (before[2] != g_looks.names) g_looks.asked = -2;
+  for (const std::string& name : g_takes.names) g_labels.push_back(director::About(name));
 }
 void FilesList(const Stage& s, const director::Status& d) {
   Title("FILES");
+  // Somebody may be putting files into the folder just now.
+  static ULONGLONG looked = 0;
+  if (const ULONGLONG now = GetTickCount64(); now > looked + 2000) looked = now, g_refresh = true;
   ShelfList(s, d, g_takes, d.frames && !d.recording);
   ShelfList(s, director::Get(), g_paths, !d.path->keys().empty());
   ShelfList(s, director::Get(), g_looks, true);
   Section("FOLDER");
+  if (Action("Add files somebody sent you")) Run(s, "add");
   if (Action("Open Dolly's folder")) Run(s, "folder");
 }
 
@@ -632,7 +661,7 @@ void ExportList(const Stage& s, const director::Status& d) {
 void List(const Stage& s, float top, float bottom) {
   const director::Status d = director::Get();
   if (g_out <= 0) return;
-  const float edge = 16 * g, foot = 34 * g, width = (g_tab == kSettingsTab ? 620 : 480) * g;
+  const float edge = 16 * g, foot = 34 * g, width = (g_tab == kSettingsTab || (s.lobby && g_tab == kFilesTab) ? 620 : 480) * g;
   const float x = kMargin * g - edge - (1 - Ease(g_out)) * (width + 80 * g);
   ImGui::SetNextWindowPos({x, top + 10 * g});
   ImGui::SetNextWindowSizeConstraints({width + 130 * g, 0}, {width + 130 * g, bottom - top - 24 * g});
@@ -671,6 +700,7 @@ void List(const Stage& s, float top, float bottom) {
 }
 
 // ---- the strip with the tabs, as on the main menu
+bool InLobby(int tab) { return tab == kFilesTab || tab == kQualityTab || tab == kSettingsTab; }
 float Tabs(const Stage& s, const director::Status& d) {
   const float line = std::round(4 * g), height = std::round(50 * g), top = std::round(30 * g - (1 - Ease(g_up)) * 110 * g), room = std::round(30 * g);
   const float wide = Screen().x, middle = top + line + height / 2, size = 30 * g;
@@ -682,6 +712,7 @@ float Tabs(const Stage& s, const director::Status& d) {
   constexpr float pad = 31;
   float x = (kMargin + kInset - pad) * g;
   for (int i = 0; i < kTabs; ++i) {
+    if (s.lobby && !InLobby(i)) continue;
     const float w = Width(size, names[i], 1.5f * g) + 2 * pad * g;
     ImGui::SetCursorScreenPos({x, top + line});
     if (ImGui::InvisibleButton(names[i], {w, height})) g_tab = i, g_refresh = true, StopListening();
@@ -698,6 +729,7 @@ float Tabs(const Stage& s, const director::Status& d) {
   const char* const views[] = {"GAME CAMERA", "FREE CAMERA", "CAMERA PATH"};
   std::string text = std::string(views[View(d)]) + Format("  %.0f\xC2\xB0", camera::Current().fov);
   if (s.frozen) text += "  FROZEN";
+  if (s.lobby) text = "MAIN MENU";
   float right = wide - (kMargin - 28) * g;
   {
     const float w = Width(size, text, 1.5f * g) + 56 * g;
@@ -891,22 +923,25 @@ void Timeline(const Stage& s, const director::Status& d, ImDrawList* list, ImVec
 float Bottom(const Stage& s) {
   const director::Status d = director::Get();
   const ImVec2 screen = Screen();
-  const float line = std::round(4 * g), strip = std::round(50 * g), band = std::round(104 * g), foot = std::round(52 * g), gap = std::round(5 * g);
+  const float line = std::round(4 * g), strip = s.lobby ? 0 : std::round(50 * g), band = std::round(104 * g), foot = std::round(52 * g), gap = std::round(5 * g);
   const float whole = line + strip + band + gap + line + gap + foot;
   const float top = std::round(screen.y - whole + (1 - Ease(g_up)) * whole);
   ImDrawList* list = Begin("bottom", {0, top}, {screen.x, whole}, !s.flying);
   float y = top;
   list->AddRectFilled({0, y}, {screen.x, y + line}, kRed);
   y += line;
-  list->AddRectFilled({0, y}, {screen.x, y + strip}, kNight | IM_COL32_A_MASK);
-  Transport(s, d, list, y, strip);
+  if (!s.lobby) {
+    list->AddRectFilled({0, y}, {screen.x, y + strip}, kNight | IM_COL32_A_MASK);
+    Transport(s, d, list, y, strip);
+  }
   y += strip;
   list->AddRectFilled({0, y}, {screen.x, y + band}, kRed);
   // The name, set like the one on the title screen.
   const float big = 80 * g, little = 24 * g, name = Width(big, "DOLLY"), right = screen.x - kMargin * g;
   Write(list, right - name, y + 41 * g, big, kLight, "DOLLY");
   Write(list, right - name, y + 86 * g, little, kLight, "PROJECT 8", Align::Left, (name - Width(little, "PROJECT 8")) / 8);
-  Timeline(s, d, list, {kMargin * g, y}, {right - name - 86 * g, y + band});
+  if (s.lobby) Write(list, kMargin * g, y + band / 2, 30 * g, kLight, "Open a take, and Dolly takes you to where it was recorded.");
+  else Timeline(s, d, list, {kMargin * g, y}, {right - name - 86 * g, y + band});
   y += band;
   list->AddRectFilled({0, y}, {screen.x, y + gap}, kNight);
   y += gap;
@@ -930,7 +965,9 @@ float Bottom(const Stage& s) {
     const std::string move[] = {Caps("fly-forward"), Caps("fly-left"), Caps("fly-back"), Caps("fly-right")};
     if (std::none_of(std::begin(move), std::end(move), [](const std::string& m) { return m.empty(); })) prompts.push_back({move[0] + ' ' + move[1] + ' ' + move[2] + ' ' + move[3], "MOVE"});
   };
-  if (s.flying) {
+  if (s.lobby) {
+    prompt("full-screen", nullptr, "FULL SCREEN");
+  } else if (s.flying) {
     prompt("pointer", nullptr, "MENU");
     prompts.push_back({"MOUSE", "LOOK"});
     walk();
@@ -950,7 +987,7 @@ float Bottom(const Stage& s) {
     prompt("save-film", nullptr, "SAVE");
     prompt("palette", nullptr, "SEARCH");
   }
-  prompt("hide", nullptr, "HIDE");
+  if (!s.lobby) prompt("hide", nullptr, "HIDE");
   prompt("free-camera", nullptr, "CLOSE");
   const int count = static_cast<int>(prompts.size());
   float size = 25 * g, space = 34 * g, total = 0;
@@ -1103,6 +1140,10 @@ void Do(const Stage& s, std::string_view id, bool repeat) {
   const director::Status d = director::Get();
   const auto is = [&](auto... names) { return ((id == names) || ...); };
   if (repeat && !is("step-back", "step-forward", "prev-key", "next-key", "speed-up", "speed-down")) return;
+  if (s.lobby && !is("free-camera", "discard", "stop", "save-film", "save-film-as", "open-film", "settings", "quality", "full-screen")) {
+    if (s.open || is("record", "cinematic")) Say("Open a take first. Dolly takes you to where it was recorded.");
+    return;
+  }
   // For what is done with the pointer.
   const auto show = [&](int tab) {
     if (!s.open) Run(s, "menu 1");
@@ -1199,6 +1240,7 @@ void Draw(const Stage& stage, float scale) {
   }
   // Undo and redo can take the chosen key away or give its place to another.
   if (const auto& keys = director::Get().path->keys(); g_key >= 0 && (g_key >= static_cast<int>(keys.size()) || std::fabs(keys[g_key].time - g_key_time) > 1e-6)) Pick(keys, g_key_time);
+  if (stage.lobby && !InLobby(g_tab)) g_tab = kFilesTab, g_refresh = true;
   const float step = ImGui::GetIO().DeltaTime / 0.22f;
   g_up = stage.open ? std::min(1.f, g_up + step) : 0;
   g_out = stage.open ? std::clamp(g_out + (stage.flying ? -step : step), 0.f, 1.f) : 0;
