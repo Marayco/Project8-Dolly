@@ -55,7 +55,7 @@ constexpr Chord With(int key, bool shift = false) { return {key, true, shift, fa
 constexpr KeyBinding Everywhere(const char* id, const char* title, Chord a = {}, Chord b = {}, bool always = false) { return {id, title, KeyScope::Everywhere, false, always, {a, b}}; }
 constexpr KeyBinding Hold(const char* id, const char* title, int a, int b = 0) { return {id, title, KeyScope::Flight, true, false, {{a}, {b}}}; }
 constexpr KeyBinding Flight(const char* id, const char* title, int a, int b = 0) { return {id, title, KeyScope::Flight, false, false, {{a}, {b}}}; }
-constexpr KeyBinding Editor(const char* id, const char* title, Chord a) { return {id, title, KeyScope::Editor, false, false, {a, {}}}; }
+constexpr KeyBinding Editor(const char* id, const char* title, Chord a, Chord b = {}) { return {id, title, KeyScope::Editor, false, false, {a, b}}; }
 }  // namespace
 
 const std::vector<KeyBinding>& DefaultBindings() {
@@ -96,6 +96,9 @@ const std::vector<KeyBinding>& DefaultBindings() {
       Editor("to-end", "To the end", {kEnd}),
       Editor("prev-key", "To the key before", {kOpen}),
       Editor("next-key", "To the next key", {kClose}),
+      Editor("zoom-in", "Zoom into the timeline", With(kPlus), With(kNumPlus)),
+      Editor("zoom-out", "Zoom out of the timeline", With(kMinus), With(kNumMinus)),
+      Editor("zoom-all", "The whole take on the timeline", With('0'), With(kNumpad0)),
       Editor("key", "Add a key", {'K'}),
       Editor("unkey", "Remove this key", {kDelete}),
       Editor("camera-view", "Path camera or your own", {'V'}),

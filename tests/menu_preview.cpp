@@ -160,6 +160,8 @@ int main(int argc, char** argv) {
     g_status.frames = 786, g_status.length = 13.17, g_status.clock = 6.42, g_status.playing = g_status.paused = true;
     for (const double t : {0.8, 4.1, 6.42, 11.3}) g_path.Set({t, {}, {}, 60, dolly::Ease::InOut});
   }
+  if (has("long")) g_status.length = 74.84, g_status.frames = 4479, g_status.clock = 42.89;
+  if (has("past")) g_path.Set({90, {}, {}, 60, dolly::Ease::InOut});
   if (has("rec")) g_status.recording = true, g_status.playing = g_status.paused = false, g_status.frames = 252, g_status.clock = 4.2;
   dolly::ui::Stage stage;
   stage.open = !has("closed");
@@ -169,7 +171,14 @@ int main(int argc, char** argv) {
   stage.swap = !has("career");
   stage.skater = has("hawk") ? 2 : stage.lobby ? -1 : 0;
   stage.locked = 0xFFFC0000 & ~(1ull << 23);
-  stage.run = [](const std::string&) { return std::string("ok"); };
+  stage.run = [](const std::string& line) {
+    std::printf("run: %s\n", line.c_str());
+    double t = 0;
+    int key = 0;
+    if (sscanf_s(line.c_str(), "seek %lf", &t) == 1) g_status.clock = std::min(t, g_status.length);
+    if (sscanf_s(line.c_str(), "key move %d %lf", &key, &t) == 2) g_path.Move(static_cast<std::size_t>(key), t);
+    return std::string("ok");
+  };
   if (has("focus")) g_look.focus = true, g_look.on_skater = false, g_look.distance = 3.2f, g_look.aperture = 2, g_look.exposure = 0.4f, g_look.contrast = 0.2f, g_look.lut = "low chase", g_look.bars = 2.39f;
   if (has("still")) dolly::exporter::g_settings.part = 2;
   if (has("effects")) g_look.bloom = 0.4f, g_look.grain = 0.2f, g_look.vignette = 0.3f, g_look.rays = 0.5f, g_look.lut = "Warm print";
@@ -177,23 +186,34 @@ int main(int argc, char** argv) {
   if (has("palette")) dolly::ui::Do(stage, "palette");
   if (has("say")) dolly::ui::Say("Dolly is ready. Press [@free-camera] to fly the camera");
   if (has("kept")) g_status.recording = true, g_status.playing = false, dolly::ui::Frame(stage), g_status.recording = false, dolly::ui::Frame(stage), Sleep(400);
-  const auto click = [&](float x, float y, int frame) {
-    if (frame == 0) io.AddMousePosEvent(x * g, y * g);
-    if (frame == 2) io.AddMouseButtonEvent(0, true);
-    if (frame == 3) io.AddMouseButtonEvent(0, false);
+  // "@x,y" clicks there, "@x,y>X" and "#x,y>X" drag to X with the left and the middle button, "~x,y,n" and "^x,y,n" turn the wheel
+  // there, the second with Shift, and "!id" does what that key does. "+x,y" leaves the pointer there.
+  struct Deed {
+    char kind = 0;
+    float x = 0, y = 0, more = 0;
+    std::string id;
   };
-  // "@x,y" clicks there; "+x,y" leaves the pointer there.
-  std::vector<std::pair<float, float>> clicks;
-  for (std::size_t i = 0; (i = scene.find('@', i)) != std::string::npos; ++i) {
-    float x = 0, y = 0;
-    if (sscanf_s(scene.c_str() + i, "@%f,%f", &x, &y) == 2) clicks.push_back({x, y});
+  std::vector<Deed> clicks;
+  for (std::size_t i = 0; (i = scene.find_first_of("@#~^!", i)) != std::string::npos; ++i) {
+    Deed e{scene[i]};
+    e.id = scene.substr(i + 1, scene.find(' ', i) - i - 1);
+    if (e.kind == '!' || sscanf_s(scene.c_str() + i + 1, "%f,%f%*1[>,]%f", &e.x, &e.y, &e.more) >= 2) clicks.push_back(e);
   }
+  const auto click = [&](const Deed& e, int frame) {
+    const int button = e.kind == '#' ? 2 : 0;
+    if (e.kind == '!') return frame == 0 ? dolly::ui::Do(stage, e.id) : static_cast<void>(0);
+    if (frame == 0) io.AddMousePosEvent(e.x * g, e.y * g), io.AddKeyEvent(ImGuiMod_Shift, e.kind == '^');
+    if (e.kind == '~' || e.kind == '^') return frame == 2 ? io.AddMouseWheelEvent(0, e.more) : static_cast<void>(0);
+    if (frame == 2) io.AddMouseButtonEvent(button, true);
+    if (frame == 4 && e.more != 0) io.AddMousePosEvent(e.more * g, e.y * g);
+    if (frame == 6) io.AddMouseButtonEvent(button, false);
+  };
   float hover_x = -1, hover_y = -1;
   if (const auto i = scene.find('+'); i != std::string::npos) (void)sscanf_s(scene.c_str() + i, "+%f,%f", &hover_x, &hover_y);
   const int frames = 12 + static_cast<int>(clicks.size()) * 8 + 8;
   for (int i = 0; i < frames; ++i) {
     const int at = i - 6;
-    if (at >= 0 && at / 8 < static_cast<int>(clicks.size())) click(clicks[at / 8].first, clicks[at / 8].second, at % 8);
+    if (at >= 0 && at / 8 < static_cast<int>(clicks.size())) click(clicks[at / 8], at % 8);
     if (i == frames - 6) io.AddMousePosEvent(hover_x < 0 ? -9999 : hover_x * g, hover_y < 0 ? -9999 : hover_y * g);
     ImGui::NewFrame();
     dolly::ui::Draw(stage, g);

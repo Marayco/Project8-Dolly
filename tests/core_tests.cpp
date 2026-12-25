@@ -11,6 +11,7 @@
 #include "core/quality.h"
 #include "core/stock.h"
 #include "core/shadow_shader.h"
+#include "core/span.h"
 #include "core/path.h"
 #include "core/take.h"
 
@@ -45,6 +46,47 @@ static void TestInflate() {
     CHECK(out.size() <= 100000);
   }
   CHECK(!Inflate(own, out, 299));
+}
+
+static void TestSpan() {
+  const auto near_to = [](double a, double b) { return std::fabs(a - b) < 1e-9; };
+  Span s{0, 80};
+  CHECK(s.Whole(80) && s.Holds(0) && s.Holds(80) && !s.Holds(81));
+  // The moment under the pointer stays there.
+  s.Zoom(0.5, 60, 0.75, 80);
+  CHECK(near_to(s.size(), 40) && near_to(s.At(0.75), 60) && near_to(s.Part(60), 0.75) && !s.Whole(80));
+  s.Zoom(0.5, 60, 0.75, 80);
+  CHECK(near_to(s.from, 45) && near_to(s.to, 65));
+  // Never past the ends of the take, never closer than the least, and never wider than the take.
+  s.Move(-100, 80);
+  CHECK(near_to(s.from, 0) && near_to(s.to, 20));
+  s.Move(1000, 80);
+  CHECK(near_to(s.from, 60) && near_to(s.to, 80));
+  s.Zoom(1e-9, 80, 1, 80);
+  CHECK(near_to(s.size(), Span::kLeast) && near_to(s.to, 80));
+  s.Zoom(1e9, 79.9, 0.5, 80);
+  CHECK(near_to(s.from, 0) && near_to(s.to, 80) && s.Whole(80));
+  // Zooming out next to an end still shows the time, just not at the same part.
+  s = {0, 10};
+  s.Zoom(2, 9, 0.9, 80);
+  CHECK(near_to(s.from, 0) && near_to(s.to, 20) && s.Holds(9));
+  // The page turns, and not before it has to.
+  s = {20, 30};
+  s.Show(25, 80), s.Show(30, 80);
+  CHECK(near_to(s.from, 20));
+  s.Show(30.1, 80);
+  CHECK(near_to(s.from, 29.1) && near_to(s.size(), 10));
+  s.Show(29, 80);
+  CHECK(near_to(s.from, 20) && s.Holds(29));
+  s.Show(80, 80);
+  CHECK(near_to(s.to, 80) && near_to(s.size(), 10));
+  s.Show(0, 80);
+  CHECK(near_to(s.from, 0) && near_to(s.size(), 10));
+  // A take shorter than the least is whole, whatever is done.
+  s = {0, 0.1};
+  s.Zoom(0.5, 0.05, 0.5, 0.1);
+  s.Move(1, 0.1);
+  CHECK(near_to(s.from, 0) && near_to(s.to, 0.1) && s.Whole(0.1));
 }
 
 static void TestKeys() {
@@ -114,6 +156,7 @@ static void TestKeys() {
   CHECK(id({4}, true) == "place-key" && id({4}, false) == "place-key" && id({4, false, true}, true) == "place-key");
   CHECK(id({0x25}, true) == "time-slower" && id({0x25}, false) == "step-back");
   CHECK(id({0xBB, false, true}, false) == "speed-up" && id({0x6D}, true) == "speed-down");
+  CHECK(id({0xBB, true}, false) == "zoom-in" && id({0xBB, true, true}, false) == "zoom-in" && id({0x6D, true}, false) == "zoom-out" && id({'0', true}, false) == "zoom-all" && id({0xBB, true}, true) == "speed-up");
   CHECK(id({'R', true}, false).empty() && id({'R'}, false) == "level" && id({'V'}, true) == "camera-view");
   bool down[256] = {};
   down['Q'] = true;
@@ -320,6 +363,7 @@ int main(int count, char** words) {
   TestHistory();
   TestQuality();
   TestInflate();
+  TestSpan();
   TestKeys();
   // Angles and bases agree, stay orthonormal and right-handed.
   for (float y = -3; y <= 3; y += 0.5f)

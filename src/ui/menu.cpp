@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/roster.h"
+#include "core/span.h"
 #include "core/stock.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -29,10 +30,14 @@ ULONGLONG g_said_until = 0;
 int g_key = -1;         // the chosen key
 double g_key_time = 0;  // and its time, which finds it again when the order changes
 int g_dragging = -1;
-double g_drag_time = 0;
+double g_drag_time = 0, g_drag_from = 0;  // where it is now, and where it was taken hold of
+Span g_span, g_span_now;  // the part of the take on the timeline: where it is going, and where it is on the way there
+std::size_t g_span_frames = 0;
+double g_span_length = -1;  // of the take it belongs to
 enum Tab { kCameraTab, kPathTab, kLookTab, kWorldTab, kQualityTab, kFilesTab, kExportTab, kSettingsTab, kTabs };
 int g_tab = kCameraTab;
 bool g_scrubbing = false, g_fresh = true;
+bool g_on_timeline = false;  // the pointer is
 bool g_refresh = true;  // the lists of saved files
 std::vector<std::string> g_luts;
 bool g_name_it = false;  // the name of the take is about to be typed
@@ -176,7 +181,7 @@ void PathList(const Stage& s, const director::Status& d) {
     const std::string how = "ick a moment on the timeline, fly to your shot and press " + Word("key") + ".";
     Hint((!d.frames       ? "Record a line with " + Word("record") + " first. Then film it: p" + how
           : keys.empty() ? "P" + how + " Two keys make a move."
-                         : std::string("Click a star on the timeline to change that key. Drag it to change its time.")).c_str());
+                         : std::string("Click a star on the timeline to change that key. Drag it to change its time. The mouse wheel zooms into the timeline.")).c_str());
     return;
   }
   const Key key = keys[g_key];
@@ -1018,36 +1023,125 @@ void Transport(const Stage& s, const director::Status& d, ImDrawList* list, floa
   g = whole;
 }
 
+// Another take is shown whole.
+void FitSpan(const director::Status& d) {
+  if (d.frames == g_span_frames && d.length == g_span_length) return;
+  g_span = g_span_now = {0, std::max(d.length, 0.001)};
+  g_span_frames = d.frames, g_span_length = d.length;
+}
+// By key: around the playhead, or around the middle when that is somewhere else.
+void ZoomTimeline(const director::Status& d, double factor) {
+  if (!d.frames || d.recording) return Say(d.recording ? "Stop recording first. [@record]" : "Record a line first. [@record]");
+  FitSpan(d);
+  const double time = d.playing && g_span.Holds(d.clock) ? d.clock : g_span.At(0.5);
+  g_span.Zoom(factor, time, g_span.Part(time), std::max(d.length, 0.001));
+}
+
+// The whole take in small, with the part the timeline shows. Drag that, or click where to go. True while the pointer is on it.
+bool Overview(const director::Status& d, ImDrawList* list, float left, float width, float top, float bottom, double length) {
+  ImGui::SetCursorScreenPos({left - 14 * g, top});
+  ImGui::InvisibleButton("overview", {width + 28 * g, bottom - top});
+  const bool over = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
+  const float least = 18 * g, middle = std::round((top + bottom) / 2), half = std::round(3 * g);
+  const auto x = [&](double t) { return left + static_cast<float>(t / length) * width; };
+  const auto ends = [&] {
+    // Never too small to take hold of.
+    const float wide = std::max(x(g_span_now.to) - x(g_span_now.from), least), from = std::clamp((x(g_span_now.from) + x(g_span_now.to) - wide) / 2, left, left + width - wide);
+    return ImVec2(from, from + wide);
+  };
+  const float mouse = ImGui::GetIO().MousePos.x;
+  const double under = (mouse - left) / width * length;
+  static double grip = 0;  // where it was taken hold of, from its middle
+  if (ImGui::IsItemActivated()) {
+    const ImVec2 now = ends();
+    grip = mouse < now.x || mouse > now.y ? 0 : under - g_span.At(0.5);
+    g_span.Move(under - grip - g_span.At(0.5), length);
+  } else if (held && ImGui::GetIO().MouseDelta.x != 0) {
+    g_span.Move(under - grip - g_span.At(0.5), length);
+    g_span_now = g_span;
+  }
+  list->AddRectFilled({left, middle - half}, {left + width, middle + half}, IM_COL32(70, 14, 22, 255));
+  const ImVec2 now = ends();
+  list->AddRectFilled({now.x, middle - half}, {now.y, middle + half}, over || held ? IM_COL32(240, 226, 224, 255) : IM_COL32(196, 160, 160, 255));
+  const auto mark = [&](double t, ImU32 colour) { list->AddRectFilled({std::round(x(t)) - g, middle - half - 2 * g}, {std::round(x(t)) + g, middle + half + 2 * g}, colour); };
+  for (const Key& key : d.path->keys()) mark(std::min(key.time, length), IM_COL32(255, 204, 92, 255));
+  if (d.playing) mark(d.clock, IM_COL32_WHITE);
+  if (over || held) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+  return over || held;
+}
+
 void Timeline(const Stage& s, const director::Status& d, ImDrawList* list, ImVec2 a, ImVec2 b) {
   const float left = a.x, width = b.x - a.x, lane = std::round(a.y + 66 * g), half = std::round(16 * g), ruler = a.y + 24 * g;
   const double length = std::max(d.length, 0.001);
-  const auto x = [&](double t) { return left + static_cast<float>(std::clamp(t / length, 0.0, 1.0)) * width; };
+  // Of the picture before: the time, whether a take was shown, and whether its playhead was on the timeline.
+  static double clock = 0;
+  static bool played = false, followed = false;
+  static bool panning = false;
+  g_on_timeline = false;
   PaintLong(list, art::kStroke, {left - 26 * g, lane - half - 3 * g}, {b.x + 26 * g, lane + half + 3 * g}, IM_COL32(70, 14, 22, 255), 0.06f, 0.06f);
   if (!d.frames || d.recording) {
     g_dragging = -1;
-    g_scrubbing = false;
+    g_scrubbing = panning = played = false;
     Write(list, (a.x + b.x) / 2, lane, 26 * g, kLight, d.recording ? "RECORDING" : "Record a line, or open a saved take under FILES", Align::Middle);
     return;
   }
+  FitSpan(d);
+  const ImGuiIO& io = ImGui::GetIO();
+  const ImVec2 mouse = io.MousePos;
+  // The page turns with the playhead, unless they went to look at something else while it plays.
+  // Nor under a key that is being dragged.
+  if (d.playing && !g_scrubbing && g_dragging < 0 && (!played || (std::fabs(d.clock - clock) > 1e-6 && (followed || d.paused)))) g_span.Show(d.clock, length);
+  clock = d.clock, played = d.playing;
+  const float low = g_span.Whole(length) ? b.y : b.y - 18 * g;  // room for the overview
   ImGui::SetCursorScreenPos({a.x - 14 * g, a.y});
-  ImGui::InvisibleButton("timeline", {width + 28 * g, b.y - a.y});
-  const bool hovered = ImGui::IsItemHovered();
-  const ImVec2 mouse = ImGui::GetIO().MousePos;
+  ImGui::InvisibleButton("timeline", {width + 28 * g, low - a.y});
+  const bool hovered = ImGui::IsItemHovered(), started = ImGui::IsItemActivated(), held = ImGui::IsItemActive();
+  g_on_timeline = hovered || held || panning;
+  if (low < b.y && Overview(d, list, left, width, low, b.y, length)) g_on_timeline = true;
+  if (g_on_timeline && io.MouseWheel != 0) {
+    if (io.KeyShift) g_span.Move(-0.15 * io.MouseWheel * g_span.size(), length);
+    else {
+      const double part = std::clamp(static_cast<double>((mouse.x - left) / width), 0.0, 1.0);
+      g_span.Zoom(std::pow(0.8, io.MouseWheel), g_span_now.At(part), part, length);
+    }
+  }
+  if (hovered && ImGui::IsMouseClicked(2)) panning = true;
+  panning = panning && ImGui::IsMouseDown(2);
+  // Both, so that a zoom on its way goes on.
+  const auto move = [&](float part) {
+    const double by = part * g_span_now.size();
+    g_span.Move(by, length), g_span_now.Move(by, length);
+  };
+  if (panning) move(-io.MouseDelta.x / width);
+  // Held past an end, it goes on that way.
+  if (held && (g_scrubbing || (g_dragging >= 0 && ImGui::IsMouseDragging(0, 3 * g)))) {
+    const float past = mouse.x < left - 14 * g ? mouse.x - left + 14 * g : mouse.x > b.x + 14 * g ? mouse.x - b.x - 14 * g : 0;
+    move(std::clamp(past / (40 * g), -1.f, 1.f) * io.DeltaTime);
+  }
+  const double glide = 1 - std::exp(-io.DeltaTime / 0.05);
+  g_span_now.from += (g_span.from - g_span_now.from) * glide, g_span_now.to += (g_span.to - g_span_now.to) * glide;
+  if (std::fabs(g_span.from - g_span_now.from) + std::fabs(g_span.to - g_span_now.to) < 1e-3 * g_span.size()) g_span_now = g_span;
+  if (g_dragging < 0) followed = g_span.Holds(d.clock);
+  const Span shown = g_span_now;
+  const auto x = [&](double t) { return left + static_cast<float>(shown.Part(t)) * width; };
+  const auto star = [&](double t) { return x(std::min(t, length)); };  // a key after the end of a shorter take waits there
 
   // Marks no closer than 90 pixels.
-  double step = 0.1;
-  for (const double candidate : {0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0}) {
+  double step = 0.05;
+  for (const double candidate : {0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0}) {
     step = candidate;
-    if (step / length * width >= 90 * g) break;
+    if (step / shown.size() * width >= 90 * g) break;
   }
-  for (double t = 0; t <= length + 1e-6; t += step) {
+  for (int i = static_cast<int>(std::ceil(shown.from / step - 1e-6)); i * step <= shown.to + 1e-6; ++i) {
+    const double t = i * step;
     list->AddRectFilled({std::round(x(t)), ruler - 9 * g}, {std::round(x(t)) + std::round(2 * g), ruler + 12 * g}, IM_COL32(222, 200, 198, 130));
-    const std::string text = step < 1 ? Format("%.1f", t) : Format("%d:%02d", static_cast<int>(t + 0.5) / 60, static_cast<int>(t + 0.5) % 60);
-    if (x(t) + 44 * g < b.x) Write(list, x(t) + 8 * g, ruler - g, 19 * g, IM_COL32(236, 208, 204, 255), text);
+    const int minutes = static_cast<int>(t + 1e-6) / 60;
+    const std::string text = step < 1 ? Format(step < 0.1 ? "%d:%05.2f" : "%d:%04.1f", minutes, std::fabs(t - 60 * minutes)) : Format("%d:%02d", minutes, static_cast<int>(t + 0.5) % 60);
+    if (x(t) + 10 * g + Width(19 * g, text) < b.x) Write(list, x(t) + 8 * g, ruler - g, 19 * g, IM_COL32(236, 208, 204, 255), text);
   }
   const float head = std::round(x(d.clock));
-  if (d.playing) {
-    list->PushClipRect({left - 30 * g, a.y}, {head, b.y}, true);
+  if (d.playing && head > left - 26 * g) {
+    list->PushClipRect({left - 30 * g, a.y}, {std::min(head, b.x + 30 * g), b.y}, true);
     PaintLong(list, art::kStroke, {left - 26 * g, lane - half - 3 * g}, {b.x + 26 * g, lane + half + 3 * g}, IM_COL32(196, 178, 176, 255), 0.06f, 0.06f);
     list->PopClipRect();
   }
@@ -1057,14 +1151,15 @@ void Timeline(const Stage& s, const director::Status& d, ImDrawList* list, ImVec
   const float r = 15 * g;
   int near_key = -1;
   for (int i = 0; i < count; ++i)
-    if (hovered && std::fabs(mouse.x - x(keys[i].time)) < r && std::fabs(mouse.y - lane) < r + 5 * g) near_key = i;
-  const double under = std::clamp(static_cast<double>((mouse.x - left) / width), 0.0, 1.0) * length;
-  const bool started = ImGui::IsItemActivated();
+    if (hovered && std::fabs(mouse.x - star(keys[i].time)) < r && std::fabs(mouse.y - lane) < r + 5 * g) near_key = i;
+  const double under = std::clamp(shown.At(std::clamp(static_cast<double>((mouse.x - left) / width), 0.0, 1.0)), 0.0, length);
   if (started) {
-    if (near_key >= 0) Pick(keys, keys[near_key].time), g_dragging = near_key, g_drag_time = keys[near_key].time, g_tab = kPathTab;
+    if (near_key >= 0) Pick(keys, keys[near_key].time), g_dragging = near_key, g_drag_time = g_drag_from = keys[near_key].time, g_tab = kPathTab;
     else g_scrubbing = true;
   }
-  if (ImGui::IsItemActive()) {
+  // Undo or Del while it is held can give its place to another key.
+  if (g_dragging >= 0 && (g_dragging >= count || std::fabs(keys[g_dragging].time - g_drag_from) > 1e-6)) g_dragging = -1;
+  if (held) {
     if (g_dragging >= 0 && ImGui::IsMouseDragging(0, 3 * g)) g_drag_time = under;
     if (g_scrubbing && (started || std::fabs(under - d.clock) > 1e-4)) Scrub(s, under);
   } else {
@@ -1075,18 +1170,20 @@ void Timeline(const Stage& s, const director::Status& d, ImDrawList* list, ImVec
   }
   if (near_key >= 0 || g_dragging >= 0) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 
-  if (d.playing) {
-    list->AddRectFilled({head - 2 * g, a.y + 8 * g}, {head + 2 * g, b.y - 8 * g}, IM_COL32_WHITE);
+  if (d.playing && head > left - 2 && head < b.x + 2) {
+    list->AddRectFilled({head - 2 * g, a.y + 8 * g}, {head + 2 * g, std::min(low, b.y - 8 * g)}, IM_COL32_WHITE);
     list->AddTriangleFilled({head - 9 * g, a.y + 6 * g}, {head + 9 * g, a.y + 6 * g}, {head, a.y + 19 * g}, IM_COL32_WHITE);
   }
   // Each key is a star.
+  list->PushClipRect({left - 28 * g, a.y}, {b.x + 28 * g, b.y}, true);
   for (int i = 0; i < count; ++i) {
     const bool chosen = i == g_key;
     const float size = (chosen ? 20 : i == near_key ? 18 : 15) * g;
-    const ImVec2 c{x(i == g_dragging ? g_drag_time : keys[i].time), lane};
+    const ImVec2 c{star(i == g_dragging ? g_drag_time : keys[i].time), lane};
     Paint(list, art::kStar, {c.x - size - 3 * g, c.y - size - 3 * g}, {c.x + size + 3 * g, c.y + size + 3 * g}, IM_COL32(40, 8, 14, 255));
     Paint(list, art::kStar, {c.x - size, c.y - size}, {c.x + size, c.y + size}, chosen ? IM_COL32(255, 204, 92, 255) : IM_COL32_WHITE);
   }
+  list->PopClipRect();
 }
 
 float Bottom(const Stage& s) {
@@ -1148,8 +1245,14 @@ float Bottom(const Stage& s) {
     prompt("level", nullptr, "LEVEL");
     prompt("key", nullptr, "ADD KEY");
   } else {
-    prompts.push_back({"RIGHT_MOUSE", "LOOK"});
-    walk();
+    if (g_on_timeline) {
+      prompts.push_back({"WHEEL", "ZOOM"});
+      prompts.push_back({"SHIFT WHEEL/MIDDLE_MOUSE", "SIDEWAYS"});
+      prompt("zoom-all", nullptr, "WHOLE TAKE");
+    } else {
+      prompts.push_back({"RIGHT_MOUSE", "LOOK"});
+      walk();
+    }
     prompt("step-back", "step-forward", "STEP");
     prompt("prev-key", "next-key", "KEYS");
     prompt("camera-view", nullptr, "PATH VIEW");
@@ -1321,7 +1424,7 @@ void Frame(const Stage& s) {
 void Do(const Stage& s, std::string_view id, bool repeat) {
   const director::Status d = director::Get();
   const auto is = [&](auto... names) { return ((id == names) || ...); };
-  if (repeat && !is("step-back", "step-forward", "prev-key", "next-key", "speed-up", "speed-down")) return;
+  if (repeat && !is("step-back", "step-forward", "prev-key", "next-key", "speed-up", "speed-down", "zoom-in", "zoom-out")) return;
   if (s.lobby && !is("free-camera", "discard", "stop", "save-film", "save-film-as", "open-film", "settings", "quality", "full-screen")) {
     if (s.open || is("record", "cinematic")) Say("Open a take first. Dolly takes you to where it was recorded.");
     return;
@@ -1375,6 +1478,8 @@ void Do(const Stage& s, std::string_view id, bool repeat) {
   } else if (is("prev-key", "next-key")) JumpToKey(s, is("next-key"));
   else if (is("step-back", "step-forward")) Scrub(s, (d.playing ? d.clock : 0) + (is("step-back") ? -1 : 1) / 60.0);
   else if (is("to-start", "to-end")) Scrub(s, is("to-start") ? 0 : d.length);
+  else if (is("zoom-in", "zoom-out")) ZoomTimeline(d, is("zoom-in") ? 0.7 : 1 / 0.7);
+  else if (is("zoom-all")) ZoomTimeline(d, 1e9);
   else if (is("camera-view")) View(d) == 2 ? static_cast<void>(Run(s, "view own")) : LookThroughPath(s);
   else if (is("undo", "redo")) StepBack(s, is("undo"));
   else if (is("save-film")) SaveAll(s);
