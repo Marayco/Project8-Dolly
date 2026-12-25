@@ -223,7 +223,7 @@ bool Take::Peek(const std::filesystem::path& file, Label& out) {
   shape.parts_ = h.parts;
   Label next;
   in.seekg(static_cast<std::streamoff>(sizeof h + (h.frames - 1) * sizeof(double)));
-  if (!in.read(reinterpret_cast<char*>(&next.seconds), sizeof(double)) || !std::isfinite(next.seconds)) return false;
+  if (!in.read(reinterpret_cast<char*>(&next.seconds), sizeof(double)) || !(next.seconds >= 0 && next.seconds <= kLongest)) return false;
   if (h.version >= 4) {
     char place[kPlace];
     in.seekg(static_cast<std::streamoff>(h.frames * shape.stride() * sizeof(float)), std::ios::cur);
@@ -269,7 +269,7 @@ bool Take::Load(const std::filesystem::path& file, std::string& problem) {
   }
   if (!in || next.times_[0] != 0) return false;
   for (std::size_t i = 1; i < next.times_.size(); ++i)
-    if (!(next.times_[i] > next.times_[i - 1]) || !std::isfinite(next.times_[i])) return false;
+    if (!(next.times_[i] > next.times_[i - 1]) || next.times_[i] > kLongest) return false;
   for (float v : next.data_)
     if (!std::isfinite(v)) return false;
   *this = std::move(next);

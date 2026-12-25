@@ -209,11 +209,14 @@ std::string Path::Save() const {
   return out.str();
 }
 
+// A key somewhere else than in a level comes from a damaged file.
+static bool Near(const Vec3& at) { return std::fabs(at.x) < 1e6f && std::fabs(at.y) < 1e6f && std::fabs(at.z) < 1e6f; }
+
 bool Path::Load(const std::string& text, std::string& problem) {
   std::istringstream in(text);
   std::string line, word;
   int number = 1;
-  if (!std::getline(in, line) || line != "project8-dolly-path 1") {
+  if (!std::getline(in, line) || line.substr(0, line.find('\r')) != "project8-dolly-path 1") {
     problem = "This is not a Dolly camera path, or it is from a newer version.";
     return false;
   }
@@ -235,7 +238,7 @@ bool Path::Load(const std::string& text, std::string& problem) {
       Key k;
       ok = static_cast<bool>(row >> k.time >> k.position.x >> k.position.y >> k.position.z >> k.angles.yaw >> k.angles.pitch >> k.angles.roll >> k.fov >> word);
       const auto* name = std::find(std::begin(kEaseNames), std::end(kEaseNames), word);
-      ok = ok && name != std::end(kEaseNames) && k.fov > 1 && k.fov < 170 && std::isfinite(k.time) && (next.state_.keys.empty() || k.time > next.state_.keys.back().time);
+      ok = ok && name != std::end(kEaseNames) && k.fov > 1 && k.fov < 170 && k.time >= 0 && k.time <= kLongest && Near(k.position) && (next.state_.keys.empty() || k.time > next.state_.keys.back().time);
       if (ok) {
         k.ease = static_cast<Ease>(name - std::begin(kEaseNames));
         if (!(row >> k.focus) || !(k.focus >= 0 && k.focus < 10000)) k.focus = 0;  // older paths have none

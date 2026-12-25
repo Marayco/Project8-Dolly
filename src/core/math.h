@@ -3,6 +3,7 @@
 #include <cmath>
 
 namespace dolly {
+constexpr double kLongest = 24 * 60 * 60;  // seconds: a file with a later moment in it is damaged
 inline constexpr float kPi = 3.14159265358979f;
 struct Vec3 {
   float x = 0, y = 0, z = 0;

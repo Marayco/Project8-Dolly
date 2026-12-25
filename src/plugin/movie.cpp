@@ -38,6 +38,11 @@ bool Movie::Open(const std::filesystem::path& to, bool pictures, int width, int 
   std::error_code error;
   std::filesystem::create_directories(pictures ? to : to.parent_path(), error);
   if (error) return problem = "The folder for it could not be made.", false;
+  // Asked before anything else, because Windows Security can keep a program out of the Videos folder, and no later error says so.
+  const std::filesystem::path trial = pictures ? to / L"dolly.part" : std::filesystem::path(to) += L".part";
+  const HANDLE file = CreateFileW(trial.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return problem = "Dolly may not write to the folder for videos. Windows Security may be blocking it, or the disk is full.", false;
+  CloseHandle(file);
   if (pictures) {
     if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m.images)))) return true;
     return problem = "Windows cannot write PNG files here.", false;
@@ -115,7 +120,7 @@ bool WritePicture(const std::filesystem::path& to, const std::uint8_t* bgra, int
       SUCCEEDED(images->CreateFormatConverter(&plain)) && SUCCEEDED(plain->Initialize(picture.Get(), format, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) &&
       SUCCEEDED(frame->WriteSource(plain.Get(), nullptr)) && SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit()))
     return true;
-  return problem = "A picture could not be written. Is the disk full?", false;
+  return problem = "A picture could not be written. Windows Security may be blocking the folder, or the disk is full.", false;
 }
 
 bool Movie::Add(const std::uint8_t* bgra, std::string& problem) {

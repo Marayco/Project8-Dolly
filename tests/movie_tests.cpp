@@ -102,6 +102,13 @@ int main() {
   for (const auto& f : std::filesystem::directory_iterator(folder / "pictures")) files += f.file_size() > 1000;
   CHECK(files == 3 && std::filesystem::exists(folder / "pictures" / "000001.png"));
   MFShutdown();
+  // A place that cannot be written to is named as such.
+  std::filesystem::create_directories(folder / "kept.mp4.part");
+  {
+    dolly::Movie m;
+    problem.clear();
+    CHECK(!m.Open(folder / "kept.mp4", false, w, h, 30, problem) && problem.find("may not write") != std::string::npos);
+  }
 
   // Half the time white and half black is half the light, which looks like 186.
   dolly::Exposure e;

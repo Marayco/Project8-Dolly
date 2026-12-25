@@ -75,7 +75,7 @@ bool Look::Load(const std::string& text, std::string& problem) {
   std::istringstream in(text);
   std::string line, word;
   int number = 1;
-  if (std::getline(in, line); line != "project8-dolly-look 1") {
+  if (std::getline(in, line); line.substr(0, line.find('\r')) != "project8-dolly-look 1") {
     problem = "This is not a Dolly look, or it is from a newer version.";
     return false;
   }
@@ -88,7 +88,7 @@ bool Look::Load(const std::string& text, std::string& problem) {
     if (word == "on") ok = static_cast<bool>(row >> next.on);
     else if (word == "focus") ok = static_cast<bool>(row >> next.focus);
     else if (word == "skater") ok = static_cast<bool>(row >> next.on_skater);
-    else if (word == "lut") ok = static_cast<bool>(std::getline(row >> std::ws, next.lut));
+    else if (word == "lut") ok = static_cast<bool>(std::getline(row >> std::ws, next.lut)), next.lut = next.lut.substr(0, next.lut.find('\r'));
     else {
       LookField field;
       float* at = Find(next, word, &field);

@@ -231,7 +231,7 @@ void NeedsDepth(const char* what) {
   const ULONGLONG now = GetTickCount64();
   if (effects::DepthSeen() || now > drawn + 500) since = now;  // it takes a moment to arrive
   drawn = now;
-  if (now > since + 1500) Hint(Format("%s anti-aliasing. Turn on 2x or 4x in the game's launcher.", what).c_str());
+  if (now > since + 1500) Hint(Format("%s the game's depth, which has not arrived. Load a level, or restart the game.", what).c_str());
 }
 template <class Set>
 void FocusRows(const Stage& s, const Look& look, const Set& set) {

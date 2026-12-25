@@ -1,5 +1,5 @@
 #pragma once
-// The keys a person can change, with their usual values: the ones the other Directors use. A key is a Windows virtual-key code.
+// The keys a person can change, with their usual values. A key is a Windows virtual-key code.
 #include <cstdint>
 #include <string>
 #include <string_view>

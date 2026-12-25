@@ -253,6 +253,8 @@ static void TestLook() {
   CHECK(a.Grades() && b.Load(a.Save(), problem) && b == a);
   const Look kept = b;
   CHECK(!b.Load("hello", problem) && !problem.empty() && b == kept);
+  CHECK(b.Load("project8-dolly-look 1\r\nexposure 0.5\r\nlut warm.cube\r\n", problem) && b.exposure == 0.5f && b.lut == "warm.cube");
+  b = kept;
   CHECK(!b.Load("project8-dolly-look 1\nexposure much\n", problem) && !b.Load("project8-dolly-look 1\nshine 1\n", problem) && b == kept);
   CHECK(b.Load("project8-dolly-look 1\nexposure 99\n", problem) && b.exposure == 4);
 
@@ -293,6 +295,9 @@ static void TestLook() {
   Path q;
   CHECK(q.Load(p.Save(), problem) && q.keys()[0].focus == 3 && q.keys()[1].focus == 0 && q.Save() == p.Save());
   CHECK(q.Load("project8-dolly-path 1\nkey 0 0 0 0 0 0 0 60 smooth\n", problem) && q.keys()[0].focus == 0);
+  CHECK(q.Load("project8-dolly-path 1\r\naim free\r\nkey 0 0 0 0 0 0 0 60 smooth 0\r\n", problem) && q.keys().size() == 1);
+  for (const char* key : {"-500 0 0 0 0 0 0 60 smooth", "1e12 0 0 0 0 0 0 60 smooth", "1 1e30 0 0 0 0 0 60 smooth"})
+    CHECK(!q.Load(std::string("project8-dolly-path 1\nkey ") + key + "\n", problem) && q.keys().size() == 1);
 }
 
 // Shaders come from the player's own disc, so none can be kept here: dolly_tests shaders <folder> <out> rewrites them for a validator.
@@ -533,6 +538,13 @@ int main(int count, char** words) {
   const auto file = std::filesystem::temp_directory_path() / "dolly_tests.take";
   Take other;
   CHECK(take.Save(file, problem) && other.Load(file, problem) && other.frames() == 100 && other.skeleton == 77);
+  // A file that says it lasts for years.
+  {
+    const double years = 1e9;
+    std::fstream(file, std::ios::binary | std::ios::in | std::ios::out).seekp(24 + 99 * 8).write(reinterpret_cast<const char*>(&years), 8);
+    Take::Label label;
+    CHECK(!other.Load(file, problem) && !problem.empty() && other.frames() == 100 && !Take::Peek(file, label));
+  }
   for (int run = 0; run < 10; ++run)
     for (double t = 0; t < 1.7; t += 0.0071) {
       Pose a, b;
