@@ -22,7 +22,7 @@ constexpr std::uint32_t kInsideShape = 0x822D4658, kView = 0x82322960;
 constexpr std::uint32_t kAddEffect = 0x822953A8, kChangeEffect = 0x82295448, kRemoveEffect = 0x822954E8, kChangeSky = 0x822933D8;
 // ---- names, as checksums
 constexpr std::uint32_t kSkater = 0x57525413, kCamera = 0xC4E311FA;  // sorts of watchers
-constexpr std::uint32_t kViewport = 0x9FD29151, kName = 0xA1DC81F9, kTime = 0x906B67BA;
+constexpr std::uint32_t kViewport = 0x9FD29151, kName = 0xA1DC81F9, kTime = 0x906B67BA, kOn = 0xF649D637;
 constexpr std::uint32_t kBloom = 0xD65FFF17, kBloomOf = 0xFC637734, kMoreBloom = 0xD419414E, kMoreBloomOf = 0x7AF7059A, kColours = 0xEB759935, kColoursOf = 0x2FB6E070;
 constexpr std::uint32_t kSkyOf = 0x5D34245C;
 constexpr std::uint32_t kNow = 0xC777A691, kOutside = 0xC45DE82C, kNothing = 0xA1934E80;  // sets of effects: the one in use, the usual one, none
@@ -145,10 +145,12 @@ Asked AskedNow(PPCContext& ctx) {
   return a;
 }
 
-void Change(PPCContext& ctx, std::uint32_t effect, std::uint32_t to, float seconds) {
+void Change(PPCContext& ctx, std::uint32_t effect, std::uint32_t to, float seconds, bool stay_on = false) {
   if (!to) return;
   Values v(ctx);
-  guest::Call(ctx, kChangeEffect, {v.Number(kViewport, 0).Name(kName, effect).Real(kTime, seconds).All(to).at(), 0});
+  v.Number(kViewport, 0).Name(kName, effect).Real(kTime, seconds).All(to);
+  if (stay_on) v.Number(kOn, 1);
+  guest::Call(ctx, kChangeEffect, {v.at(), 0});
 }
 // The title's own script does the same with these, one after the other.
 void Put(PPCContext& ctx, std::uint32_t set, std::uint32_t more, float seconds) {
@@ -165,7 +167,8 @@ void Put(PPCContext& ctx, std::uint32_t set, std::uint32_t more, float seconds) 
     guest::Call(ctx, kAddEffect, {v.Number(kViewport, 0).Name(kName, kMoreBloom).All(none).at(), 0});
     g_added = true;
   }
-  if (Effect(ctx, kMoreBloom)) Change(ctx, kMoreBloom, more ? more : none, seconds);
+  // Going out it stays on until it is through: switched off, it would be gone at once.
+  if (Effect(ctx, kMoreBloom)) Change(ctx, kMoreBloom, more ? more : none, seconds, !more && seconds > 0);
   g_until = GetTickCount64() + static_cast<ULONGLONG>(seconds * 1000);
   ++g_changes;
 }
