@@ -996,6 +996,8 @@ DWORD WINAPI Main(void* self) {
   Log("ready");
   WaitForSingleObject(g_leave, INFINITE);
   dolly::pipe::Stop();
+  CloseHandle(g_leave);  // only commands set it, and there are no more of them
+  g_leave = nullptr;
   input::Remove();
 #ifdef DOLLY_DEV
   for (Trace& t : g_traces)

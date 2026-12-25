@@ -20,9 +20,10 @@ static_assert(sizeof(Basis) == 36 && sizeof(Vec3) == 12 && sizeof(Matrix) == 48)
 }  // namespace
 
 void Take::Clear() {
-  times_.clear();
-  data_.clear();
-  marks_.clear();
+  // A minute is almost 19 MB, and clear() alone would keep the room of the longest take there was.
+  std::vector<double>().swap(times_);
+  std::vector<float>().swap(data_);
+  std::vector<std::uint8_t>().swap(marks_);
   parts_ = 0;
   cast.Clear();
   place.clear();

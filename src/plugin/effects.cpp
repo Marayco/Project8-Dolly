@@ -755,6 +755,7 @@ VkImage RecordBig(const Target& on, VkCommandBuffer& commands, VkExtent2D& size,
   }
   // Without room for it the file gets the window's picture.
   if (!Ready(large, lut, false, g_file)) {
+    if (!g_draws[kGradeFile]) g_broken = true;  // not the pictures but what draws them, and trying again would lose the first half
     for (Picture* p : g_file.All()) Free(*p);
     return VK_NULL_HANDLE;
   }
@@ -787,7 +788,7 @@ void DropSized() {
 void Drop(bool idle) {
   if (!g_on.device) return;
   DropSized();
-  // The game may still have work with these on its way. Then a few megabytes stay behind.
+  // The game may still have work with these on its way. Then the depth pictures stay behind.
   if (idle) {
     for (Old& o : g_old) Free(o.picture);
     std::lock_guard lock(g_depth_lock);

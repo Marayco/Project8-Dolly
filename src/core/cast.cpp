@@ -52,7 +52,7 @@ void Cast::Add(std::size_t i, double time, const Matrix* parts) {
   if (!t.samples.empty() && at <= t.samples.back().time) return;
   // One number that is none would make the whole file unreadable.
   if (!std::all_of(parts, parts + t.actor.bones + 1, Finite)) return;
-  static thread_local std::vector<std::uint8_t> pose;
+  static std::vector<std::uint8_t> pose;
   pose.clear();
   Pack(parts, t.actor.bones, pose);
   if (!t.samples.empty() && t.samples.back().at != kAway && t.data.size() - t.samples.back().at == pose.size() && !std::memcmp(&t.data[t.samples.back().at], pose.data(), pose.size())) {
@@ -100,7 +100,7 @@ bool Cast::At(std::size_t i, double time, std::vector<Matrix>& out) const {
   const Sample& now = after[-1];
   if (now.at == kAway || !Unpack(t, now.at, out)) return false;
   if (after == t.samples.end() || after->at == kAway || after->at == now.at) return true;
-  static thread_local std::vector<Matrix> from, next;
+  static std::vector<Matrix> from, next;
   if (!Unpack(t, after->at, next)) return true;
   const float seconds = after->time - now.time;
   from = out;

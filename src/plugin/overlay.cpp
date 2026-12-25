@@ -510,6 +510,12 @@ bool Remove() {
   for (int i = 0; i < 300 && g_inside; ++i) Sleep(10);
   if (g_inside) return false;
   if (!gone) Leave(VK_NULL_HANDLE);  // minimised: nothing was presented
+  if (g_gone) CloseHandle(g_gone);
+  g_gone = nullptr;
+#ifdef DOLLY_DEV
+  if (g_shot_done) CloseHandle(g_shot_done);
+  g_shot_done = nullptr;
+#endif
   std::lock_guard lock(g_ui);
   if (g_context) ImGui::DestroyContext(g_context);
   g_context = nullptr;

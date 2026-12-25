@@ -495,8 +495,14 @@ struct Opened {
 };
 std::vector<Opened> g_opened_files;
 std::string TextOf(const Shelf& f) { return &f == &g_paths ? director::Get().path->Save() : &f == &g_looks ? looks::Get().Save() : ""; }
+void Remember(Opened now) {
+  // Only the newest with the same text is ever looked up.
+  std::erase_if(g_opened_files, [&](const Opened& o) { return o.shelf == now.shelf && o.text == now.text; });
+  if (g_opened_files.size() >= 500) g_opened_files.erase(g_opened_files.begin());
+  g_opened_files.push_back(std::move(now));
+}
 void Remember(const Shelf& f) {
-  if (&f != &g_takes) g_opened_files.push_back({&f, TextOf(f), f.open, &f == &g_paths ? g_kept_path : g_kept_look});
+  if (&f != &g_takes) Remember({&f, TextOf(f), f.open, &f == &g_paths ? g_kept_path : g_kept_look});
 }
 void Kept(const director::Status& d, const Shelf& f) {
   if (&f == &g_takes) g_kept_frames = d.frames, g_kept_length = d.length;
@@ -692,14 +698,14 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
       } else if (&f == &g_paths) {
         const Opened before{&f, TextOf(f), f.open, g_kept_path};
         if (Run(s, "path load " + f.names[i])) {
-          g_opened_files.push_back(before);
+          Remember(before);
           std::snprintf(f.name, sizeof f.name, "%s", f.names[i].c_str());
           f.open = f.names[i];
           g_key = -1;
           Kept(director::Get(), f);
         }
       } else if (const Opened before{&f, TextOf(f), f.open, g_kept_look}; f.asked = -2, (!take || !d.playing || Run(s, "play 0")) && Run(s, std::string(f.word) + " load " + f.names[i])) {
-        if (!take) g_opened_files.push_back(before);
+        if (!take) Remember(before);
         std::snprintf(f.name, sizeof f.name, "%s", f.names[i].c_str());
         f.open = f.names[i];
         if (take) g_key = -1;

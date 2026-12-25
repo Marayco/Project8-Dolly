@@ -54,13 +54,13 @@ void BlendBody(const Matrix* a, const Matrix* b, std::size_t parts, float t, flo
   if (Jumped(Row(a[0], 3), Row(b[0], 3), seconds)) return same(nearest);
   // The game turns the base round between two frames when the skater changes his stance, and turns the bones back by as much.
   // Measured from the later base the bones of the earlier frame are where they were, and there is nothing left to turn.
-  static thread_local std::vector<Matrix> from;
-  static thread_local std::vector<float> steps;
+  static std::vector<Matrix> from;
+  static std::vector<float> steps;
   from.assign(a, a + parts);
   const float turned = Cosine(a[0], b[0]), most = std::clamp(26 * seconds, 0.8f, 3.f);
   if (turned < 0.87f && Rigid(a[0]) && Rigid(b[0])) {
-    static thread_local std::vector<Matrix> back;
-    static thread_local std::vector<float> left;
+    static std::vector<Matrix> back;
+    static std::vector<float> left;
     back.assign(a, a + parts);
     steps.clear(), left.clear();
     for (int r = 0; r < 3; ++r) SetRow(back[0], r, Row(b[0], r));
