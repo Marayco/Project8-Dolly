@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cmath>
 
 #include "plugin/guest.h"
 
@@ -10,6 +11,9 @@ namespace dolly::camera {
 namespace {
 constexpr std::uint32_t kViewportList = 0x82779A70;  // circular, next at +0x20
 constexpr std::uint32_t kPosition = 0x70, kRotation = 0x80, kFov = 0xC4;
+// The title works kFov out from these each time it draws, so a zoom has to go into the first: the angle asked for, what its tangent is
+// divided by, and what it is multiplied by for every camera.
+constexpr std::uint32_t kAskedFov = 0xC0, kNarrower = 0xD8, kWider = 0x826E4ADC;
 constexpr std::uint32_t kSavedFrom = 0x70, kSavedSize = 0x78;
 
 bool g_free = false;
@@ -115,6 +119,9 @@ void Begin(const Shot* shot) {
   const float m[12] = {b.right.x, b.right.y, b.right.z, 0, b.up.x, b.up.y, b.up.z, 0, b.back.x, b.back.y, b.back.z, 0};
   guest::WriteFloats(g_camera + kPosition, p, 4);
   guest::WriteFloats(g_camera + kRotation, m, 12);
+  float narrower = 1, wider = 1;
+  if (!guest::ReadFloat(g_camera + kNarrower, narrower) || !guest::ReadFloat(kWider, wider) || !(narrower > 0) || !(wider > 0)) narrower = wider = 1;
+  guest::WriteFloat(g_camera + kAskedFov, 360 / kPi * std::atan(std::tan(shot->fov * kPi / 360) * narrower / wider));
   guest::WriteFloat(g_camera + kFov, shot->fov);
 }
 
