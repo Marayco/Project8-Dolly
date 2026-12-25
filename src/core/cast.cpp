@@ -56,14 +56,19 @@ void Cast::Add(std::size_t i, double time, const Matrix* parts) {
   pose.clear();
   Pack(parts, t.actor.bones, pose);
   if (!t.samples.empty() && t.samples.back().at != kAway && t.data.size() - t.samples.back().at == pose.size() && !std::memcmp(&t.data[t.samples.back().at], pose.data(), pose.size())) {
-    // Still standing there. Two samples say so as well as a hundred.
-    const std::size_t n = t.samples.size();
-    if (n > 1 && t.samples[n - 2].at == t.samples[n - 1].at) t.samples.back().time = at;
-    else t.samples.push_back({at, t.samples.back().at});
+    StandStill(t.samples, at);
     return;
   }
   t.samples.push_back({at, static_cast<std::uint32_t>(t.data.size())});
   t.data.insert(t.data.end(), pose.begin(), pose.end());
+}
+
+// Six samples say so as well as a hundred: three where it began and three where it ends, so that the curve past the frames
+// around those does not know that there is a gap between them.
+void Cast::StandStill(std::vector<Sample>& to, float at) {
+  const std::size_t n = to.size();
+  if (n >= 6 && to[n - 6].at == to[n - 1].at) to[n - 3].time = to[n - 2].time, to[n - 2].time = to[n - 1].time, to[n - 1].time = at;
+  else to.push_back({at, to.back().at});
 }
 
 void Cast::Away(std::size_t i, double time) {
@@ -97,14 +102,25 @@ bool Cast::At(std::size_t i, double time, std::vector<Matrix>& out) const {
   const float at = static_cast<float>(time);
   const auto after = std::upper_bound(t.samples.begin(), t.samples.end(), at, [](float v, const Sample& s) { return v < s.time; });
   if (after == t.samples.begin()) return false;
-  const Sample& now = after[-1];
-  if (now.at == kAway || !Unpack(t, now.at, out)) return false;
-  if (after == t.samples.end() || after->at == kAway || after->at == now.at) return true;
-  static std::vector<Matrix> from, next;
-  if (!Unpack(t, after->at, next)) return true;
-  const float seconds = after->time - now.time;
-  from = out;
-  BlendBody(from.data(), next.data(), from.size(), (at - now.time) / seconds, seconds, out.data());
+  auto first = after - 1, last = after;
+  if (first->at == kAway) return false;
+  // The curve may be as far as a frame behind the time, and it needs one more on both sides.
+  for (int k = 0; k < 3 && first != t.samples.begin() && first[-1].at != kAway; ++k) --first;
+  for (int k = 0; k < 3 && last != t.samples.end() && last->at != kAway; ++k) ++last;
+  const auto n = static_cast<std::size_t>(last - first);
+  const Moment now = Find(time, n, [&](std::size_t k) { return static_cast<double>(first[k].time); });
+  const Sample* four[4] = {};
+  for (std::size_t k = 0; k < 4; ++k)
+    if (now.frame + k >= 1 && now.frame + k <= n) four[k] = &first[now.frame + k - 1];
+  const auto still = [&](const Sample* s) { return !s || s->at == four[1]->at; };
+  if (std::all_of(std::begin(four), std::end(four), still)) return Unpack(t, four[1]->at, out);
+  static std::vector<Matrix> poses[4];
+  Still frames[4];
+  for (int k = 0; k < 4; ++k)
+    if (four[k] && Unpack(t, four[k]->at, poses[k])) frames[k] = {poses[k].data(), poses[k][0], four[k]->time};
+  if (!frames[1].parts || !frames[2].parts) return Unpack(t, four[1]->at, out);
+  out.resize(t.actor.bones + 1);
+  SmoothBody(frames, out.size(), now.t, nullptr, out.data());
   return true;
 }
 
@@ -143,6 +159,15 @@ bool Cast::Load(const char* data, std::size_t size) {
         for (const float f : m.m)
           if (!std::isfinite(f)) return false;
     }
+    // Takes from before have two samples for standing still.
+    std::vector<Sample> samples;
+    for (const Sample& s : t.samples) {
+      constexpr float kFrame = 1 / 60.f;
+      if (!samples.empty() && s.at != kAway && s.at == samples.back().at && s.time - samples.back().time > 6 * kFrame)
+        for (const float time : {samples.back().time + kFrame, samples.back().time + 2 * kFrame, s.time - 2 * kFrame, s.time - kFrame}) samples.push_back({time, s.at});
+      samples.push_back(s);
+    }
+    t.samples = std::move(samples);
     tracks.push_back(std::move(t));
   }
   if (size) return false;

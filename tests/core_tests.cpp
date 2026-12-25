@@ -332,7 +332,7 @@ int TryTake(const char* file, int board) {
     take.At(take.time(i - 1), a), take.At(take.time(i), b), take.At((take.time(i - 1) + take.time(i)) / 2, half);
     const float share = size(half) / std::min(size(a), size(b));
     worst = std::min(worst, share);
-    // No part may face where it faces in neither frame.
+    // No part may face where it faces in neither frame, but for a hand that the game turns over in one. Wheels do as they like.
     const auto facing = [](const Pose& p, std::size_t part, std::size_t base) {
       const float *m = p.parts[part].m, *by = p.parts[base].m;
       std::array<float, 9> out{};
@@ -340,10 +340,8 @@ int TryTake(const char* file, int board) {
         for (int j = 0; j < 3; ++j) out[k] += m[k / 3 * 3 + j] * by[j * 3 + k % 3];
       return out;
     };
-    for (std::size_t k = 0; k < half.parts.size(); ++k) {
-      const std::size_t base = k < static_cast<std::size_t>(board) ? 0 : board;
-      if (k == base) continue;
-      const auto x = facing(a, k, base), y = facing(b, k, base), z = facing(half, k, base);
+    for (std::size_t k = 1; k < static_cast<std::size_t>(board); ++k) {
+      const auto x = facing(a, k, 0), y = facing(b, k, 0), z = facing(half, k, 0);
       float to_a = -1, to_b = -1;
       for (int n = 0; n < 9; ++n) to_a += x[n] * z[n], to_b += y[n] * z[n];
       if (std::max(to_a, to_b) / 2 < 0.6f) ++twisted;
@@ -352,6 +350,90 @@ int TryTake(const char* file, int board) {
   }
   std::printf("%zu frames, %d moments broken, smallest %.0f%%, %d parts twisted\n", take.frames(), broken, worst * 100, twisted);
   return broken != 0;
+}
+
+// In slow motion nothing may show where one recorded frame ends and the next begins, whatever the game did between them.
+static void TestSmooth() {
+  constexpr int kFrames = 120, kStall = 30, kStance = 45, kHalfTurn = 60, kTwist = 80;
+  const auto place = [](float yaw, float pitch, Vec3 at) {
+    const Basis b = ToBasis(Angles{yaw, pitch, 0});
+    return Matrix{{b.right.x, b.right.y, b.right.z, b.up.x, b.up.y, b.up.z, b.back.x, b.back.y, b.back.z, at.x, at.y, at.z}};
+  };
+  const auto put = [](Vec3 v, const Matrix& m) {
+    return Vec3{v.x * m.m[0] + v.y * m.m[3] + v.z * m.m[6] + m.m[9], v.x * m.m[1] + v.y * m.m[4] + v.z * m.m[7] + m.m[10], v.x * m.m[2] + v.y * m.m[5] + v.z * m.m[8] + m.m[11]};
+  };
+  // Turned about a spot of its own that stays with the body.
+  const auto about = [&](float yaw, float pitch, Vec3 spot, float half) {
+    Matrix m = place(yaw + half, pitch, {});
+    const Vec3 to = put(spot, place(half, 0, {})), now = put(spot, m);
+    m.m[9] = to.x - now.x, m.m[10] = to.y - now.y, m.m[11] = to.z - now.z;
+    return m;
+  };
+  const Vec3 wrist{0.7f, 1.4f, 0.1f}, axle{0, 0.03f, 0.24f};
+  Take take;
+  float x = 0;
+  for (int i = 0; i < kFrames; ++i) {
+    if (i) x += i == kStall + 1 ? 0 : 0.22f;  // the game stops him for one frame as he jumps
+    const float half = i > kStance ? kPi : 0;
+    Pose p;
+    p.parts = {place(0.2f - half, 0, {x, 0.2f, 3}), about(0, 0.3f * std::sin(i * 0.1f), {0, 1, 0}, half), about(i > kTwist ? 3 : 0.2f * std::sin(i * 0.2f), 0.2f * std::sin(i * 0.13f), wrist, half),
+               about(0, 0, {}, half), place(i > kHalfTurn ? 0.2f + kPi : 0.2f, 0, {x, 0.1f, 3}), about(0, 0.4f * std::sin(i * 0.17f), axle, 0), place(0, 0, {})};
+    p.eye = {x, 2, 0};
+    CHECK(take.Add((i + (i % 3 == 1 ? 0.03 : 0)) / 60.0, p));  // no two frames take quite the same time
+  }
+  take.board = 4;
+  Pose p;
+  Vec3 was[3][2];
+  float worst[3] = {}, least = 1, most = 0;
+  for (int n = 0; n < (kFrames - 1) * 8; ++n) {
+    CHECK(take.At(n / 480.0, p));
+    // A shoulder, the wrist, and the middle of the board.
+    const Vec3 now[3] = {put(put({0, 1, 0}, p.parts[1]), p.parts[0]), put(put(wrist, p.parts[2]), p.parts[0]), put({}, p.parts[4])};
+    for (int k = 0; k < 3; ++k) {
+      if (n > 1) worst[k] = std::max(worst[k], Length(now[k] - was[k][0] * 2 + was[k][1]));
+      if (n && !k) least = std::min(least, Length(now[0] - was[0][0])), most = std::max(most, Length(now[0] - was[0][0]));
+      was[k][1] = was[k][0], was[k][0] = now[k];
+    }
+    const float off = Length(put(axle, p.parts[5]) - axle);
+    CHECK(off < 0.001f);  // the wheel stays on its board
+  }
+  for (const float w : worst) CHECK(w < 0.0005f);
+  CHECK(least > 0.22f / 8 * 0.88f && most < 0.22f / 8 * 1.12f);  // he does not stop, and does not rush after
+  // Half a turn of the board does not show at all.
+  Pose q;
+  take.At((kHalfTurn + 0.49) / 60, p), take.At((kHalfTurn + 0.53) / 60, q);
+  CHECK(Near(put({0, 0, 0.4f}, p.parts[4]), put({0, 0, 0.4f}, q.parts[4]), 0.02f));
+  // A frame that only took less time than the others is not one that he stopped for.
+  Take even;
+  even.board = 1;
+  double when = 0;
+  for (int i = 0; i < 40; ++i) {
+    p.parts = {place(0, 0, {static_cast<float>(when) * 10, 0, 0}), place(0, 0, {static_cast<float>(when) * 10, 0, 0})};
+    CHECK(even.Add(when, p));
+    when += i == 20 ? 1 / 120.0 : 1 / 60.0;
+  }
+  for (double t = 0; t < 0.6; t += 0.002) CHECK(even.At(t, p) && Near(p.root().x, static_cast<float>(t) * 10));
+  // Someone who waited for a long time does not start before he starts.
+  Cast cast;
+  const std::size_t who = cast.Enter({1, 2, 3, 4, 0, Role::Person});
+  for (int i = 0; i < 700; ++i) {
+    const Matrix m = place(0, 0, {std::max(0, i - 600) * 0.03f, 0, 0});
+    cast.Add(who, i / 60.0, &m);
+  }
+  std::string file;
+  cast.Save(file);
+  Cast again;
+  CHECK(again.Load(file.data(), file.size()));
+  std::vector<Matrix> pose;
+  float last = 0, step = 0;
+  for (int n = 0; n < 690 * 8; ++n) {
+    CHECK(again.At(who, n / 480.0, pose));
+    const float at = pose[0].m[9];
+    if (n < 598 * 8) CHECK(at == 0.f);
+    CHECK(std::fabs(at - last - step) < 0.0005f);
+    step = at - last, last = at;
+  }
+  CHECK(Near(last, (689.875f - 600) * 0.03f));
 }
 
 int main(int count, char** words) {
@@ -430,7 +512,7 @@ int main(int count, char** words) {
   CHECK(!loaded.Load("project8-dolly-path 1\nkey 0 0 0 0 0 0 0 60 smooth\nkey 0 0 0 0 0 0 0 60 smooth\n", problem) && loaded.Save() == good);
   CHECK(!loaded.Load("project8-dolly-path 1\nkey 0 nonsense\n", problem) && loaded.Save() == good);
 
-  // Takes: exact at recorded frames, blended between, the same every time, and safe against bad files.
+  // Takes: what moves evenly is where it was recorded and evenly between, the same every time, and safe against bad files.
   Take take;
   Pose pose, back;
   CHECK(!take.At(0, back) && !take.Add(0, pose));
@@ -444,9 +526,9 @@ int main(int count, char** words) {
     CHECK(take.Add(i / 60.0, pose));
   }
   CHECK(!take.Add(1.0, pose) && take.frames() == 100 && Near(static_cast<float>(take.length()), 1.65f));
-  CHECK(take.At(take.time(40), back) && back.parts[0].m[3] == 40 * 0.15f + 3 && back.parts[2].m[0] == 40 * -0.1f && back.eye.x == 10.f);
+  CHECK(take.At(take.time(40), back) && Near(back.parts[0].m[3], 40 * 0.15f + 3) && Near(back.parts[2].m[0], 40 * -0.1f) && Near(back.eye.x, 10));
   CHECK(take.At(40.5 / 60, back) && Near(back.parts[0].m[0], 6.075f) && Near(ToAngles(back.view).yaw, 2.025f));
-  CHECK(take.At(-1, back) && back.parts[0].m[0] == 0.f && take.At(50, back) && back.parts[0].m[0] == 99 * 0.15f);
+  CHECK(take.At(-1, back) && Near(back.parts[0].m[0], 0) && take.At(50, back) && Near(back.parts[0].m[0], 99 * 0.15f));
   pose.parts.resize(4), CHECK(!take.Add(9, pose));
   const auto file = std::filesystem::temp_directory_path() / "dolly_tests.take";
   Take other;
@@ -468,17 +550,21 @@ int main(int count, char** words) {
     };
     const auto facing = [](const Matrix& m) { return std::atan2(-m.m[2], m.m[0]); };
     std::vector<Matrix> mid(6);
-    const std::vector<Matrix> still = body(0, 0), spun = body(0.7f, 0), stance = body(3, -3);
-    BlendBody(still.data(), spun.data(), 6, 0.5f, 1 / 60.f, mid.data());
-    CHECK(Near(facing(mid[0]), 0.35f) && Near(mid[5].m[9], 1.f));
-    BlendBody(still.data(), stance.data(), 6, 0.25f, 1 / 60.f, mid.data());
-    CHECK(Near(facing(mid[0]), 3.f) && Near(facing(mid[4]), -3.f) && Near(mid[4].m[9], stance[4].m[9]));
+    const auto between = [&](const std::vector<Matrix>& a, const std::vector<Matrix>& b, float t, double seconds) {
+      SmoothBody({{}, {a.data(), a[0], 0}, {b.data(), b[0], seconds}, {}}, 6, t, nullptr, mid.data());
+    };
+    const std::vector<Matrix> still = body(0, 0), spun = body(0.2f, 0), stance = body(3, -3);
+    between(still, spun, 0.5f, 1 / 60.0);
+    CHECK(Near(facing(mid[0]), 0.1f) && Near(mid[5].m[9], 1.f, 0.01f));
+    between(still, stance, 0.25f, 1 / 60.0);
+    CHECK(std::fabs(std::sin(facing(mid[0]) + facing(mid[4]))) < 0.001f && Near(Length({mid[4].m[9], 0, mid[4].m[11]}), 0.8f));
     const std::vector<Matrix> cut = body(2, 0);
-    BlendBody(still.data(), cut.data(), 6, 0.25f, 1 / 60.f, mid.data());
+    between(still, cut, 0.25f, 1 / 60.0);
     CHECK(Near(facing(mid[0]), 0.f));
-    BlendBody(still.data(), cut.data(), 6, 0.25f, 0.1f, mid.data());
-    CHECK(Near(facing(mid[0]), 0.5f));
+    between(still, cut, 0.25f, 0.1);
+    CHECK(Near(facing(mid[0]), 0.5f, 0.1f));
   }
+  TestSmooth();
   // Everyone else goes into the same file. They come and go, stand still for nothing, and are where they were to a millimetre.
   {
     Take full = take;
@@ -494,11 +580,11 @@ int main(int count, char** words) {
     for (int i = 0; i <= 60; ++i) full.cast.Add(one, 0.2 + i / 30.0, walking(i / 30.f).data());
     const std::size_t walked = full.cast.bytes();
     for (int i = 61; i < 6000; ++i) full.cast.Add(one, 0.2 + i / 30.0, walking(2).data());
-    CHECK(full.cast.bytes() < walked + 40);
+    CHECK(full.cast.bytes() < walked + 80);
     std::vector<Matrix> broken = walking(1);
     broken[2].m[4] = std::nanf("");
     full.cast.Add(one, 200.5, broken.data());
-    CHECK(full.cast.bytes() < walked + 40);
+    CHECK(full.cast.bytes() < walked + 80);
     full.cast.Away(one, 201);
     full.cast.Add(one, 210, walking(0.5f).data());
     const Matrix car = place(1, {7, 8, 9});
@@ -511,7 +597,7 @@ int main(int count, char** words) {
       CHECK(reread.cast.At(one, 0.2 + t, got) && got.size() == 3);
       const std::vector<Matrix> want = walking(std::min(t, 2.f));
       for (int n = 0; n < 3 && got.size() == 3; ++n)
-        for (int k = 0; k < 12; ++k) CHECK(std::fabs(got[n].m[k] - want[n].m[k]) < 0.001f);
+        for (int k = 0; k < 12; ++k) CHECK(std::fabs(got[n].m[k] - want[n].m[k]) < (t == 2 ? 0.012f : 0.001f));  // he comes to a stop there, and not at once
     }
     std::filesystem::resize_file(file, std::filesystem::file_size(file) - 1);
     CHECK(!reread.Load(file, problem) && reread.cast.size() == 2);
@@ -545,8 +631,8 @@ int main(int count, char** words) {
     Pose far = b;
     for (float* v : {&far.parts[0].m[9], &far.eye.x}) *v += 9;
     Take cut;
-    CHECK(cut.Add(0, b) && cut.Add(1 / 60.0, far) && cut.At(0.4 / 60, half) && half.parts[0].m[9] == b.parts[0].m[9] && half.eye.x == b.eye.x);
-    CHECK(cut.At(0.6 / 60, half) && half.parts[0].m[9] == far.parts[0].m[9] && half.eye.x == far.eye.x);
+    CHECK(cut.Add(0, b) && cut.Add(1 / 60.0, far) && cut.At(0.4 / 60, half) && Near(half.parts[0].m[9], b.parts[0].m[9]) && half.eye.x == b.eye.x);
+    CHECK(cut.At(0.6 / 60, half) && Near(half.parts[0].m[9], far.parts[0].m[9]) && half.eye.x == far.eye.x);
   }
 
   std::printf(g_failed ? "%d failed\n" : "all passed\n", g_failed);

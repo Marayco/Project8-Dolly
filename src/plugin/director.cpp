@@ -381,7 +381,11 @@ bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
         if (sub == "frame") r.frame = v == "follow" ? Frame::Follow : Frame::World;
       }
       if (ok && r.frame != g_path.rules().frame && !g_path.keys().empty() && !g_take.frames()) problem = "Open the take first. The keys need it to know where the skater is.";
-      else if (ok) ChangeRules(r);
+      else if (ok) {
+        // A take that has not played yet does not know which parts are the board, and where he is hangs on that next to a mend.
+        if (std::string none; !g_take.board && g_take.frames() && skater::Find(ctx, none) && skater::Skeleton() == g_take.skeleton) g_take.board = skater::Board();
+        ChangeRules(r);
+      }
       else problem = "path save, load, clear, undo, redo, show, aim free|lookat, frame world|follow, look x y z";
     }
   } else if (word == "key") {

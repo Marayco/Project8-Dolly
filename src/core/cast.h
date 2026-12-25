@@ -48,6 +48,7 @@ class Cast {
     std::vector<Sample> samples;
     std::vector<std::uint8_t> data;
   };
+  static void StandStill(std::vector<Sample>& to, float at);
   static bool Unpack(const Track& t, std::uint32_t at, std::vector<Matrix>& out);
   std::vector<Track> tracks_;
 };

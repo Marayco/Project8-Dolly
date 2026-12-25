@@ -33,7 +33,9 @@ class Take {
   std::size_t parts() const { return parts_; }
   double length() const { return times_.empty() ? 0 : times_.back(); }
   double time(std::size_t i) const { return times_[i]; }
-  bool At(double time, Pose& out) const;  // blends between the two nearest frames; false when empty
+  // On a smooth curve through the frames around it, with what the game did in one frame and nobody could spread over a few more;
+  // false when empty.
+  bool At(double time, Pose& out) const;
   std::size_t bytes() const { return data_.size() * sizeof(float) + cast.bytes(); }
 
   bool Save(const std::filesystem::path& file, std::string& problem) const;  // replaces the file only once it is complete
@@ -46,10 +48,26 @@ class Take {
   static bool Peek(const std::filesystem::path& file, Label& out);  // reads only what a list of takes shows
 
  private:
+  // The game stops a skater for one frame as he jumps, and puts his board higher as he loses it. That goes by at full speed and
+  // is a jolt in slow motion.
+  struct Mend {
+    std::size_t frame;  // the last one before it
+    Vec3 back;          // how far it put him from where he was going
+    float turn;         // and by how much, seen from above
+    bool board;         // only the board
+  };
+  void Study() const;  // finds the joints, and what to mend
+  Matrix Base(std::size_t frame, std::size_t part) const;
+  std::size_t split() const { return board && board < parts_ ? board : parts_; }
+  const Matrix* pose(std::size_t frame) const { return reinterpret_cast<const Matrix*>(&data_[frame * stride() + 13]); }
   std::size_t stride() const { return 3 + 9 + 1 + parts_ * 12; }
   std::vector<double> times_;
   std::vector<float> data_;
   std::vector<std::uint8_t> marks_;  // for each frame, whether the board was hidden
   std::size_t parts_ = 0;
+  mutable std::vector<Joint> joints_;
+  mutable std::vector<Mend> mends_;
+  mutable std::vector<std::size_t> half_turns_;  // the first frames with the board the other way round, then back, and so on
+  mutable std::size_t studied_ = 0, studied_board_ = 0;  // the frames there were, and where the board began
 };
 }  // namespace dolly
