@@ -4,9 +4,9 @@ Project 8 Dolly itself is under the MIT licence in `LICENSE`. What follows is by
 
 ## Parts of the source that follow other work
 
-### Xbox 360 texture addresses (`src/ui/art.cpp`)
+### Xbox 360 texture addresses (`src/ui/art.cpp`) and the register layout (`src/plugin/ppc.h`)
 
-The arithmetic follows [Xenia](https://github.com/xenia-project/xenia) and [ReXGlue](https://github.com/rexglue/rexglue-sdk), which is built on it. BSD 3-Clause.
+The address arithmetic follows [Xenia](https://github.com/xenia-project/xenia) and [ReXGlue](https://github.com/rexglue/rexglue-sdk), which is built on it. The order and names of the registers are those of ReXGlue's `PPCContext`, which names XenonRecomp and UnleashedRecomp as its base. BSD 3-Clause.
 
 ```text
 Copyright (c) 2015, Ben Vanik.
@@ -117,7 +117,7 @@ Copyright (c) 2020 Advanced Micro Devices, Inc. All rights reserved.
 
 ### Formulas
 
-The turn for every pixel in `src/shaders/shade.frag` (interleaved gradient noise, 2014) and the curve for light that comes back from coloured things in `src/shaders/world.frag` (Practical Realtime Strategies for Accurate Indirect Occlusion, 2016) are by Jorge Jimenez and, for the second, his co-authors. Smoothing the steps along edges in `src/shaders/smooth.frag` follows the idea of FXAA by Timothy Lottes (2009); the code is new.
+The turn for every pixel in `src/shaders/shade.frag` and `src/shaders/rays.frag` (interleaved gradient noise, 2014) and the curve for light that comes back from coloured things in `src/shaders/world.frag` (Practical Realtime Strategies for Accurate Indirect Occlusion, 2016) are by Jorge Jimenez and, for the second, his co-authors. Smoothing the steps along edges in `src/shaders/smooth.frag` follows the idea of FXAA by Timothy Lottes (2009); the code is new. The samples in `src/shaders/lens.frag` lie on the sunflower spiral by Helmut Vogel (1979). Gathering a blur that depends on depth in a single pass is described by [Dennis Gustafsson](https://blog.voxagon.se/2018/05/04/bokeh-depth-of-field-in-single-pass.html) (2018); the code is new.
 
 ## Libraries
 
@@ -139,7 +139,7 @@ Copyright (c) 2017 Sean Barrett
 
 ### ProggyClean and ProggyForever
 
-The fonts inside Dear ImGui, used when the ones of the game cannot be read. <https://github.com/bluescan/proggyfonts>, <https://github.com/ocornut/proggyforever>. MIT licence, text at the end.
+The fonts inside Dear ImGui, used when neither the game's font nor one from Windows can be read. <https://github.com/bluescan/proggyfonts>, <https://github.com/ocornut/proggyforever>. MIT licence, text at the end.
 
 ```text
 Copyright (c) 2004, 2005 Tristan Grimmer
