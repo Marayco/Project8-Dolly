@@ -23,7 +23,7 @@ struct Status {
 };
 Status Get();
 std::filesystem::path Folder();  // the user's own Dolly folder
-void OpenFolder(const std::filesystem::path& folder);  // in Windows
+void OpenFolder(const std::filesystem::path& folder, const std::filesystem::path& chosen = {});  // in Windows, with one file in it chosen
 Take::Label About(const std::string& take);  // a saved one, for the list
 std::string Spoken(std::string place);        // "Z_Houses" as people say it
 std::vector<std::string> Names(const char* folder);  // saved "takes", "paths" or "looks", or the "luts" someone put there

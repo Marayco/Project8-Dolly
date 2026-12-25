@@ -1,10 +1,12 @@
 #include "plugin/effects.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -36,6 +38,11 @@ Picture g_depth;
 VkExtent2D g_depth_wanted{};
 std::uint64_t g_biggest = 0, g_needed = 0;  // pixels: of this frame's largest depth picture, and of the last frame's
 std::uint64_t g_copies = 0;
+// ---- the game's own finished picture, when that is larger than the window. Kept only while a file is made of it.
+Picture g_big;
+VkExtent2D g_big_wanted{};
+std::uint64_t g_big_copies = 0;
+std::atomic<bool> g_big_on{false};
 std::atomic<bool> g_copying{false};
 struct Watching {
   VkCommandBuffer commands = VK_NULL_HANDLE;
@@ -48,7 +55,7 @@ Slot<PFN_vkCmdPipelineBarrier> g_barrier;
 Slot<PFN_vkCmdBeginRenderPass> g_begin;
 Slot<PFN_vkCmdBlitImage> g_blit;
 Slot<PFN_vkCreateSampler> g_sampler;
-std::atomic<bool> g_slant{false};
+std::atomic<int> g_slant{0};
 std::atomic<int> g_slanted{0};
 std::atomic<std::uint64_t> g_screen{0};
 
@@ -92,6 +99,25 @@ void CopyDepth(VkCommandBuffer commands, VkImage from, VkExtent2D size) {
   ++g_copies;
 }
 
+void CopyBig(VkCommandBuffer commands, VkImage from, VkImageLayout layout, const VkImageBlit& part, VkExtent2D size) {
+  std::lock_guard lock(g_depth_lock);
+  g_big_wanted = size;
+  if (!g_big.image || g_big.size.width != size.width || g_big.size.height != size.height) return;
+  constexpr VkPipelineStageFlags kUsed = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+  VkImageMemoryBarrier turn = Turn(g_big.image, VK_IMAGE_LAYOUT_UNDEFINED, kDest, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+  g_barrier.original(commands, kUsed, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &turn);
+  VkImageBlit all = part;
+  all.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  // The same way round as it goes to the window.
+  const bool left = part.dstOffsets[1].x < part.dstOffsets[0].x, up = part.dstOffsets[1].y < part.dstOffsets[0].y;
+  const int w = static_cast<int>(size.width), h = static_cast<int>(size.height);
+  all.dstOffsets[0] = {left ? w : 0, up ? h : 0, 0}, all.dstOffsets[1] = {left ? 0 : w, up ? 0 : h, 1};
+  g_blit.original(commands, from, layout, g_big.image, kDest, 1, &all, VK_FILTER_NEAREST);
+  turn = Turn(g_big.image, kDest, kSource, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  g_barrier.original(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &turn);
+  ++g_big_copies;
+}
+
 void VKAPI_CALL OnBarrier(VkCommandBuffer commands, VkPipelineStageFlags from, VkPipelineStageFlags to, VkDependencyFlags flags, std::uint32_t memories, const VkMemoryBarrier* memory,
                           std::uint32_t buffers, const VkBufferMemoryBarrier* buffer, std::uint32_t images, const VkImageMemoryBarrier* image) {
   Inside inside;
@@ -127,7 +153,10 @@ void VKAPI_CALL OnBlit(VkCommandBuffer commands, VkImage from, VkImageLayout fro
     const std::uint64_t screen = g_screen.load(std::memory_order_relaxed);
     const auto size = [](const VkOffset3D (&o)[2]) { return VkOffset3D{std::abs(o[1].x - o[0].x), std::abs(o[1].y - o[0].y), 1}; };
     const VkOffset3D big = size(parts->srcOffsets), little = size(parts->dstOffsets);
-    if (big.x > little.x && big.y > little.y && (little.x == static_cast<int>(screen >> 32) || little.y == static_cast<int>(screen & 0xFFFFFFFF))) filter = VK_FILTER_LINEAR;
+    if (big.x > little.x && big.y > little.y && (little.x == static_cast<int>(screen >> 32) || little.y == static_cast<int>(screen & 0xFFFFFFFF))) {
+      filter = VK_FILTER_LINEAR;
+      if (g_big_on.load(std::memory_order_relaxed)) CopyBig(commands, from, from_layout, *parts, {static_cast<std::uint32_t>(big.x), static_cast<std::uint32_t>(big.y)});
+    }
   }
   g_blit.original(commands, from, from_layout, to, to_layout, count, parts, filter);
 }
@@ -148,6 +177,7 @@ VkResult VKAPI_CALL OnCreateSampler(VkDevice device, const VkSamplerCreateInfo* 
     c.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     c.anisotropyEnable = VK_TRUE;
     c.maxAnisotropy = 16;
+    if (g_slant > 1) c.mipLodBias -= 0.7f;
     if (const VkResult r = g_sampler.original(device, &c, allocator, sampler); Ok(r)) return ++g_slanted, r;
   }
   return g_sampler.original(device, info, allocator, sampler);
@@ -160,10 +190,21 @@ VkDescriptorSetLayout g_layout = VK_NULL_HANDLE;
 VkDescriptorPool g_pool = VK_NULL_HANDLE;
 VkPipelineLayout g_shape = VK_NULL_HANDLE;
 VkRenderPass g_pass = VK_NULL_HANDLE;  // draws light
-VkPipeline g_shade = VK_NULL_HANDLE, g_world = VK_NULL_HANDLE, g_lens = VK_NULL_HANDLE, g_fill = VK_NULL_HANDLE, g_glow = VK_NULL_HANDLE, g_grade = VK_NULL_HANDLE;
-enum Set { kCorners, kWorld, kLensPicture, kLensFog, kFill, kGlowPicture, kGlowFog, kGlowLens, kGlowAcross, kGlowDown, kGradePicture, kGradeFog, kGradeLens, kSets };
-VkDescriptorSet g_sets[kSets] = {};
-Picture g_copy, g_shaded, g_fogged, g_gathered, g_light, g_glows[2], g_table;
+VkRenderPass g_more_pass = VK_NULL_HANDLE;  // draws more light on what is there
+VkRenderPass g_file_pass = VK_NULL_HANDLE;  // draws what goes to a file: the same as the target's, but on a picture that is never shown
+enum Kind { kSmooth, kShade, kWorld, kLens, kFill, kRays, kGlow, kGrade, kSmoothFile, kGradeFile, kKinds };
+VkPipeline g_draws[kKinds] = {};
+enum Set { kSteps, kCorners, kDistant, kLensPicture, kLensFog, kClose, kRaysPicture, kRaysFog, kRaysSoft, kGlowPicture, kGlowFog, kGlowLens, kGlowAcross, kGlowDown, kWideFrom, kWideAcross, kWideDown,
+           kGradePicture, kGradeFog, kGradeLens, kSets };
+Picture g_table;
+int g_shared = 1;  // counts up when the depth or the table are other ones, which every set has to be told
+// Everything that has the size of the picture. One for the window, and one for files larger than it.
+struct Stage {
+  Picture copy, shaded, fogged, gathered, light, glows[2], wides[2], rays[2], out;
+  VkDescriptorSet sets[kSets] = {};
+  int told = 0;
+  auto All() { return std::array{&copy, &shaded, &fogged, &gathered, &light, &glows[0], &glows[1], &wides[0], &wides[1], &rays[0], &rays[1], &out}; }
+} g_window, g_file;
 VkBuffer g_upload = VK_NULL_HANDLE;
 VkDeviceMemory g_upload_memory = VK_NULL_HANDLE;
 bool g_table_waiting = false;  // its colours are still on their way
@@ -174,6 +215,7 @@ struct Old {
   std::uint64_t until;
 };
 std::vector<Old> g_old;  // depth pictures the game's own thread may still be drawing with
+std::uint64_t g_big_since = 0, g_big_used = 0;
 std::uint64_t g_presents = 0, g_depth_since = 0, g_depth_last = 0, g_copies_before = 0;
 
 bool Memory(const VkMemoryRequirements& need, VkMemoryPropertyFlags kind, VkDeviceMemory& out) {
@@ -195,7 +237,7 @@ void Free(Picture& p) {
   p = {};
 }
 
-bool Make(Picture& p, VkFormat format, VkExtent2D size, VkImageUsageFlags usage, std::uint32_t deep = 0) {
+bool Make(Picture& p, VkFormat format, VkExtent2D size, VkImageUsageFlags usage, std::uint32_t deep = 0, VkRenderPass pass = VK_NULL_HANDLE) {
   VkImageCreateInfo c{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
   c.imageType = deep ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
   c.format = format;
@@ -216,31 +258,31 @@ bool Make(Picture& p, VkFormat format, VkExtent2D size, VkImageUsageFlags usage,
   if (!Ok(vk.vkCreateImageView(g_on.device, &v, nullptr, &p.view))) return false;
   if (!(usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return true;
   VkFramebufferCreateInfo f{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-  f.renderPass = g_pass;
+  f.renderPass = pass ? pass : g_pass;
   f.attachmentCount = 1;
   f.pAttachments = &p.view;
   f.width = size.width, f.height = size.height, f.layers = 1;
   return Ok(vk.vkCreateFramebuffer(g_on.device, &f, nullptr, &p.frame));
 }
 
-bool MakePass() {
-  const VkAttachmentDescription a{0, kLight, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                                  VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, kRead};
+bool MakePass(VkFormat format, VkImageLayout before, VkImageLayout after, VkRenderPass& out) {
+  const VkAttachmentDescription a{0, format, VK_SAMPLE_COUNT_1_BIT, before == VK_IMAGE_LAYOUT_UNDEFINED ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+                                  VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, before, after};
   const VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
   VkSubpassDescription sub{};
   sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
   sub.colorAttachmentCount = 1;
   sub.pColorAttachments = &ref;
-  constexpr VkPipelineStageFlags kOut = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, kShade = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-  const VkSubpassDependency order[2] = {{VK_SUBPASS_EXTERNAL, 0, kOut | kShade, kOut | kShade, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, 0},
-                                        {0, VK_SUBPASS_EXTERNAL, kOut, kShade, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, 0}};
+  constexpr VkPipelineStageFlags kOut = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, kShading = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, kMove = VK_PIPELINE_STAGE_TRANSFER_BIT;
+  const VkSubpassDependency order[2] = {{VK_SUBPASS_EXTERNAL, 0, kOut | kShading | kMove, kOut | kShading, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, 0},
+                                        {0, VK_SUBPASS_EXTERNAL, kOut, kShading | kMove, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, 0}};
   VkRenderPassCreateInfo c{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
   c.attachmentCount = c.subpassCount = 1;
   c.pAttachments = &a;
   c.pSubpasses = &sub;
   c.dependencyCount = 2;
   c.pDependencies = order;
-  return Ok(vk.vkCreateRenderPass(g_on.device, &c, nullptr, &g_pass));
+  return Ok(vk.vkCreateRenderPass(g_on.device, &c, nullptr, &out));
 }
 
 template <std::size_t N>
@@ -283,6 +325,7 @@ bool MakePipeline(VkShaderModule vertex, VkShaderModule pixel, VkRenderPass pass
   return Ok(vk.vkCreateGraphicsPipelines(g_on.device, VK_NULL_HANDLE, 1, &c, nullptr, &out));
 }
 
+constexpr std::uint32_t kBound = 5;
 // What does not depend on the picture's size.
 bool MakeFixed() {
   VkSamplerCreateInfo s{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -290,23 +333,30 @@ bool MakeFixed() {
   if (!Ok(vk.vkCreateSampler(g_on.device, &s, nullptr, &g_exact))) return false;
   s.magFilter = s.minFilter = VK_FILTER_LINEAR;
   if (!Ok(vk.vkCreateSampler(g_on.device, &s, nullptr, &g_smooth))) return false;
-  VkDescriptorSetLayoutBinding b[3];
-  for (std::uint32_t i = 0; i < 3; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-  const VkDescriptorSetLayoutCreateInfo layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, b};
-  const VkDescriptorPoolSize room{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * kSets};
-  const VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kSets, 1, &room};
+  VkDescriptorSetLayoutBinding b[kBound];
+  for (std::uint32_t i = 0; i < kBound; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+  const VkDescriptorSetLayoutCreateInfo layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, kBound, b};
+  const VkDescriptorPoolSize room{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kBound * kSets};
+  const VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2 * kSets, 1, &room};
   if (!Ok(vk.vkCreateDescriptorSetLayout(g_on.device, &layout, nullptr, &g_layout)) || !Ok(vk.vkCreateDescriptorPool(g_on.device, &pool, nullptr, &g_pool))) return false;
   VkDescriptorSetLayout all[kSets];
   std::fill(std::begin(all), std::end(all), g_layout);
   const VkDescriptorSetAllocateInfo sets{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, g_pool, kSets, all};
   const VkPushConstantRange push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};
   const VkPipelineLayoutCreateInfo shape{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &g_layout, 1, &push};
-  if (!Ok(vk.vkAllocateDescriptorSets(g_on.device, &sets, g_sets)) || !Ok(vk.vkCreatePipelineLayout(g_on.device, &shape, nullptr, &g_shape)) || !MakePass()) return false;
-  const VkShaderModule modules[7] = {Module(shaders::kScreen), Module(shaders::kLens), Module(shaders::kFill), Module(shaders::kGlow), Module(shaders::kGrade), Module(shaders::kWorld), Module(shaders::kShade)};
-  const bool ok = MakePipeline(modules[0], modules[1], g_pass, g_lens) && MakePipeline(modules[0], modules[2], g_pass, g_fill) && MakePipeline(modules[0], modules[3], g_pass, g_glow) &&
-                  MakePipeline(modules[0], modules[4], g_on.pass, g_grade) && MakePipeline(modules[0], modules[5], g_pass, g_world) && MakePipeline(modules[0], modules[6], g_pass, g_shade);
+  if (!Ok(vk.vkAllocateDescriptorSets(g_on.device, &sets, g_window.sets)) || !Ok(vk.vkAllocateDescriptorSets(g_on.device, &sets, g_file.sets)) ||
+      !Ok(vk.vkCreatePipelineLayout(g_on.device, &shape, nullptr, &g_shape)) || !MakePass(kLight, VK_IMAGE_LAYOUT_UNDEFINED, kRead, g_pass) || !MakePass(kLight, kRead, kRead, g_more_pass) ||
+      !MakePass(g_on.format, VK_IMAGE_LAYOUT_UNDEFINED, kSource, g_file_pass))
+    return false;
+  const VkShaderModule screen = Module(shaders::kScreen), modules[] = {Module(shaders::kSmooth), Module(shaders::kShade), Module(shaders::kWorld), Module(shaders::kLens),
+                                                                        Module(shaders::kFill),   Module(shaders::kRays),  Module(shaders::kGlow),  Module(shaders::kGrade)};
+  bool ok = true;
+  // The first and the last draw on the finished picture, the others light.
+  for (int i = 0; i <= kGrade; ++i) ok = ok && MakePipeline(screen, modules[i], i == kSmooth || i == kGrade ? g_on.pass : g_pass, g_draws[i]);
+  ok = ok && MakePipeline(screen, modules[kSmooth], g_file_pass, g_draws[kSmoothFile]) && MakePipeline(screen, modules[kGrade], g_file_pass, g_draws[kGradeFile]);
   for (VkShaderModule m : modules)
     if (m) vk.vkDestroyShaderModule(g_on.device, m, nullptr);
+  if (screen) vk.vkDestroyShaderModule(g_on.device, screen, nullptr);
   return ok;
 }
 
@@ -341,98 +391,140 @@ bool MakeTable(const Lut* lut) {
   return g_table_waiting = true;
 }
 
-void Point(Set set, const Picture& a, VkSampler how, const Picture& b, VkSampler how_b, const Picture& c = g_table) {
-  const VkDescriptorImageInfo images[3] = {{how, a.view, kRead}, {how_b, b.view, kRead}, {g_smooth, c.view, kRead}};
-  const VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_sets[set], 0, 0, 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, images, nullptr, nullptr};
+struct Seen {
+  const Picture& picture;
+  VkSampler how;
+};
+void Point(VkDescriptorSet set, std::initializer_list<Seen> seen) {
+  VkDescriptorImageInfo images[kBound];
+  std::fill(std::begin(images), std::end(images), VkDescriptorImageInfo{g_smooth, g_table.view, kRead});
+  std::transform(seen.begin(), seen.end(), images, [](const Seen& s) { return VkDescriptorImageInfo{s.how, s.picture.view, kRead}; });
+  const VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, kBound, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, images, nullptr, nullptr};
   vk.vkUpdateDescriptorSets(g_on.device, 1, &w, 0, nullptr);
 }
 
 // Nothing of Dolly's is being drawn when this returns, so its pictures can be replaced.
-bool Ready(const Target& on, const std::shared_ptr<const Lut>& lut, bool new_lut) {
-  g_on = on;
-  if (!g_shade && !MakeFixed()) return false;
-  bool changed = false;
+bool Ready(const Target& on, const std::shared_ptr<const Lut>& lut, bool new_lut, Stage& st) {
+  const VkExtent2D size = on.size;
+  bool resting = false;
   const auto rest = [&] {
-    if (!changed) vk.vkQueueWaitIdle(on.queue);
-    changed = true;
+    if (!resting) vk.vkQueueWaitIdle(on.queue);
+    resting = true;
   };
-  if (!g_copy.image) {
+  if (!g_draws[kGrade] && !MakeFixed()) return false;
+  if (!st.copy.image || st.copy.size.width != size.width || st.copy.size.height != size.height) {
     rest();
-    const VkExtent2D little{std::max(on.size.width / 4, 1u), std::max(on.size.height / 4, 1u)}, half{std::max(on.size.width / 2, 1u), std::max(on.size.height / 2, 1u)};
-    if (!Make(g_copy, on.format, on.size, VK_IMAGE_USAGE_TRANSFER_DST_BIT) || !Make(g_fogged, kLight, on.size, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !Make(g_gathered, kLight, on.size, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
-        !Make(g_light, kLight, on.size, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !Make(g_shaded, kLight, half, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+    for (Picture* p : st.All()) Free(*p);
+    const auto part = [&](std::uint32_t n) { return VkExtent2D{std::max(size.width / n, 1u), std::max(size.height / n, 1u)}; };
+    constexpr VkImageUsageFlags kDrawn = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (!Make(st.copy, on.format, size, VK_IMAGE_USAGE_TRANSFER_DST_BIT) || !Make(st.fogged, kLight, size, kDrawn) || !Make(st.gathered, kLight, size, kDrawn) || !Make(st.light, kLight, size, kDrawn) ||
+        !Make(st.shaded, kLight, part(2), kDrawn))
       return false;
-    for (Picture& p : g_glows)
-      if (!Make(p, kLight, little, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return false;
+    // Light spreads as far in a large picture as in a small one, seen as a whole.
+    const std::uint32_t window = static_cast<std::uint32_t>(g_screen.load()), little = &st == &g_window || !window ? 4u : std::max(4u, (4 * size.height + window / 2) / window);
+    for (int i = 0; i < 2; ++i)
+      if (!Make(st.glows[i], kLight, part(little), kDrawn) || !Make(st.rays[i], kLight, part(little), kDrawn) || !Make(st.wides[i], kLight, part(4 * little), kDrawn)) return false;
+    if (&st == &g_file && !Make(st.out, on.format, size, kDrawn | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, g_file_pass)) return false;
+    st.told = 0;
   }
   if (new_lut || !g_table.image) {
     rest();
     if (!MakeTable(lut.get())) return false;
+    ++g_shared;
   }
-  std::erase_if(g_old, [](Old& o) { return o.until <= g_presents ? Free(o.picture), true : false; });
-  VkExtent2D want;
   {
     std::lock_guard lock(g_depth_lock);
-    want = g_depth_wanted.width ? g_depth_wanted : VkExtent2D{1, 1};
+    const VkExtent2D want = g_depth_wanted.width ? g_depth_wanted : VkExtent2D{1, 1};
     if (!g_depth.image || g_depth.size.width != want.width || g_depth.size.height != want.height) {
-      if (!changed) vk.vkQueueWaitIdle(on.queue), changed = true;
+      rest();
       if (g_depth.image) g_old.push_back({g_depth, g_presents + 30});
       g_depth = {};
       g_copies = g_depth_since = 0;
+      ++g_shared;
       if (!Make(g_depth, VK_FORMAT_R32_SFLOAT, want, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) return false;
     }
     // The first copy may still wait to be drawn when it is first seen here.
     if (g_copies && !g_depth_since) g_depth_since = g_presents;
     if (std::exchange(g_copies_before, g_copies) != g_copies) g_depth_last = g_presents;
   }
-  if (changed) {
-    Point(kCorners, g_copy, g_exact, g_depth, g_exact);
-    Point(kWorld, g_copy, g_exact, g_depth, g_exact, g_shaded);
-    Point(kLensPicture, g_copy, g_exact, g_depth, g_exact);
-    Point(kLensFog, g_fogged, g_exact, g_depth, g_exact);
-    Point(kFill, g_gathered, g_smooth, g_copy, g_exact);
-    Point(kGlowPicture, g_copy, g_smooth, g_copy, g_smooth);
-    Point(kGlowFog, g_fogged, g_smooth, g_copy, g_smooth);
-    Point(kGlowLens, g_light, g_smooth, g_copy, g_smooth);
-    Point(kGlowAcross, g_glows[0], g_smooth, g_copy, g_smooth);
-    Point(kGlowDown, g_glows[1], g_smooth, g_copy, g_smooth);
-    Point(kGradePicture, g_copy, g_exact, g_glows[0], g_smooth);
-    Point(kGradeFog, g_fogged, g_exact, g_glows[0], g_smooth);
-    Point(kGradeLens, g_light, g_exact, g_glows[0], g_smooth);
+  if (st.told != g_shared) {
+    rest();
+    st.told = g_shared;
+    const Seen depth{g_depth, g_exact}, copy{st.copy, g_exact}, soft{st.copy, g_smooth}, fogged{st.fogged, g_exact}, glow{st.glows[0], g_smooth}, table{g_table, g_smooth}, wide{st.wides[0], g_smooth}, rays{st.rays[1], g_smooth};
+    Point(st.sets[kSteps], {soft});
+    Point(st.sets[kCorners], {soft, depth});
+    Point(st.sets[kDistant], {copy, depth, {st.shaded, g_exact}});
+    Point(st.sets[kLensPicture], {copy, depth});
+    Point(st.sets[kLensFog], {fogged, depth});
+    Point(st.sets[kClose], {{st.gathered, g_smooth}});
+    Point(st.sets[kRaysPicture], {soft, depth});
+    Point(st.sets[kRaysFog], {{st.fogged, g_smooth}, depth});
+    Point(st.sets[kRaysSoft], {{st.rays[0], g_smooth}, depth});
+    Point(st.sets[kGlowPicture], {soft});
+    Point(st.sets[kGlowFog], {{st.fogged, g_smooth}});
+    Point(st.sets[kGlowLens], {{st.light, g_smooth}});
+    Point(st.sets[kGlowAcross], {glow});
+    Point(st.sets[kGlowDown], {{st.glows[1], g_smooth}});
+    Point(st.sets[kWideFrom], {glow});
+    Point(st.sets[kWideAcross], {wide});
+    Point(st.sets[kWideDown], {{st.wides[1], g_smooth}});
+    Point(st.sets[kGradePicture], {soft, glow, table, wide, rays});
+    Point(st.sets[kGradeFog], {{st.fogged, g_smooth}, glow, table, wide, rays});
+    Point(st.sets[kGradeLens], {{st.light, g_smooth}, glow, table, wide, rays});
   }
   return true;
 }
 
 template <class C>
-void Fill(VkCommandBuffer commands, VkRenderPass pass, VkFramebuffer frame, VkExtent2D size, VkPipeline pipeline, Set set, const C& constants) {
+void Fill(VkCommandBuffer commands, VkRenderPass pass, VkFramebuffer frame, VkExtent2D size, VkPipeline pipeline, VkDescriptorSet set, const C& constants, const VkRect2D* part = nullptr) {
   static_assert(sizeof(C) <= 128);
   VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
   begin.renderPass = pass;
   begin.framebuffer = frame;
-  begin.renderArea.extent = size;
+  begin.renderArea = part ? *part : VkRect2D{{}, size};
   vk.vkCmdBeginRenderPass(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
   vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-  vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, g_shape, 0, 1, &g_sets[set], 0, nullptr);
+  vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, g_shape, 0, 1, &set, 0, nullptr);
   const VkViewport view{0, 0, static_cast<float>(size.width), static_cast<float>(size.height), 0, 1};
-  const VkRect2D all{{}, size};
   vk.vkCmdSetViewport(commands, 0, 1, &view);
-  vk.vkCmdSetScissor(commands, 0, 1, &all);
+  vk.vkCmdSetScissor(commands, 0, 1, &begin.renderArea);
   vk.vkCmdPushConstants(commands, g_shape, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof constants, &constants);
   vk.vkCmdDraw(commands, 3, 1, 0, 0);
   vk.vkCmdEndRenderPass(commands);
+}
+
+// Two numbers from -1 to 1 in the room of one.
+std::uint32_t Pair(float a, float b) {
+  const auto one = [](float v) { return static_cast<std::uint32_t>(static_cast<std::uint16_t>(static_cast<std::int16_t>(std::lround(std::clamp(v, -1.f, 1.f) * 32767)))); };
+  return one(a) | one(b) << 16;
+}
+
+constexpr VkPipelineStageFlags kShading = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, kMoving = VK_PIPELINE_STAGE_TRANSFER_BIT, kPainting = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+// Copies a picture and leaves it as it was.
+void Keep(VkCommandBuffer commands, VkImage image, VkImageLayout layout, const Picture& to) {
+  constexpr VkAccessFlags kDrawn = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+  const VkImageMemoryBarrier before[2] = {Turn(to.image, VK_IMAGE_LAYOUT_UNDEFINED, kDest, 0, VK_ACCESS_TRANSFER_WRITE_BIT), Turn(image, layout, kSource, kDrawn | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT)};
+  vk.vkCmdPipelineBarrier(commands, kPainting | kMoving | kShading, kMoving, 0, 0, nullptr, 0, nullptr, 2, before);
+  VkImageCopy all{};
+  all.srcSubresource = all.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  all.extent = {to.size.width, to.size.height, 1};
+  vk.vkCmdCopyImage(commands, image, kSource, to.image, kDest, 1, &all);
+  const VkImageMemoryBarrier after[2] = {Turn(to.image, kDest, kRead, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT), Turn(image, kSource, layout, VK_ACCESS_TRANSFER_READ_BIT, kDrawn)};
+  vk.vkCmdPipelineBarrier(commands, kMoving, kShading | kPainting, 0, 0, nullptr, 0, nullptr, 2, after);
 }
 }  // namespace
 
 void Set(const Settings& settings) {
   std::lock_guard lock(g_asking);
   g_asked = settings;
-  g_copying = settings.active && (settings.focus || settings.fog || settings.shaded > 0);
+  g_copying = settings.active && (settings.focus || settings.fog || settings.shaded > 0 || settings.bounce > 0 || settings.look.rays > 0);
 }
 void SetLut(std::shared_ptr<const Lut> lut) {
   std::lock_guard lock(g_asking);
   g_asked_lut = std::move(lut);
   g_new_lut = true;
 }
+void KeepBig(bool on) { g_big_on = on; }
 bool Wanted() {
   std::lock_guard lock(g_asking);
   return g_asked.active && !g_broken;
@@ -444,83 +536,67 @@ bool DepthSeen() {
 
 void SetScreen(int width, int height) { g_screen = static_cast<std::uint64_t>(width) << 32 | static_cast<std::uint32_t>(height); }
 bool Install() { return g_barrier.Set(0x22A31E0, OnBarrier) && g_begin.Set(0x22A3118, OnBeginPass) && g_blit.Set(0x22A3140, OnBlit) && g_sampler.Set(0x22A32F8, OnCreateSampler); }
-void SetSlant(bool sharp) { g_slant = sharp; }
+void SetSlant(int sharp) { g_slant = sharp; }
 int Slanted() { return g_slanted; }
 void Restore() {
-  g_copying = false;
+  g_copying = g_big_on = false;
   g_barrier.Restore();
   g_begin.Restore();
   g_blit.Restore();
   g_sampler.Restore();
 }
 
-bool Record(const Target& on, VkCommandBuffer commands, VkImage image, VkFramebuffer frame) {
-  Settings s;
-  std::shared_ptr<const Lut> lut;
-  bool new_lut;
-  {
-    std::lock_guard lock(g_asking);
-    s = g_asked;
-    lut = g_asked_lut;
-    new_lut = s.active && !g_broken && std::exchange(g_new_lut, false);  // not before it is of use
-  }
-  ++g_presents;
-  {
-    std::lock_guard lock(g_depth_lock);
-    if (g_biggest) g_needed = std::exchange(g_biggest, 0);
-#ifdef DOLLY_DEV
-    g_seen_before = std::exchange(g_seen, {});
-    g_nth = 0;
-#endif
-  }
-  if (!s.active || g_broken) return false;
-  if (!Ready(on, lut, new_lut)) return g_broken = true, false;
+namespace {
+// Draws everything that is asked for. The picture comes from `image`, and goes to `frame` with `pass`.
+void Paint(const Target& on, Stage& st, const Settings& s, VkCommandBuffer& commands, VkImage image, VkImageLayout layout, VkRenderPass pass, VkFramebuffer frame, VkImage drawn, VkImageLayout drawn_layout, const Next* next = nullptr) {
   const Look& look = s.look;
-  const float wide = static_cast<float>(on.size.width), high = static_cast<float>(on.size.height);
-
-  constexpr VkPipelineStageFlags kShade = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, kMove = VK_PIPELINE_STAGE_TRANSFER_BIT, kOut = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  const float wide = static_cast<float>(on.size.width), high = static_cast<float>(on.size.height), window = static_cast<float>(g_screen.load() & 0xFFFFFFFF);
+  const float larger = &st == &g_file && window > 0 ? std::max(1.f, high / window) : 1;  // than the window
   if (g_table_waiting) {
     g_table_waiting = false;
     VkImageMemoryBarrier turn = Turn(g_table.image, VK_IMAGE_LAYOUT_UNDEFINED, kDest, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
-    vk.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kMove, 0, 0, nullptr, 0, nullptr, 1, &turn);
+    vk.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kMoving, 0, 0, nullptr, 0, nullptr, 1, &turn);
     VkBufferImageCopy all{};
     all.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     all.imageExtent = {g_table.size.width, g_table.size.height, g_table.size.width};
     vk.vkCmdCopyBufferToImage(commands, g_upload, g_table.image, kDest, 1, &all);
     turn = Turn(g_table.image, kDest, kRead, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-    vk.vkCmdPipelineBarrier(commands, kMove, kShade, 0, 0, nullptr, 0, nullptr, 1, &turn);
+    vk.vkCmdPipelineBarrier(commands, kMoving, kShading, 0, 0, nullptr, 0, nullptr, 1, &turn);
   }
-  // The picture as the game finished it.
-  const VkImageMemoryBarrier before[2] = {Turn(image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, kSource, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT),
-                                          Turn(g_copy.image, VK_IMAGE_LAYOUT_UNDEFINED, kDest, 0, VK_ACCESS_TRANSFER_WRITE_BIT)};
-  vk.vkCmdPipelineBarrier(commands, kOut | kMove | kShade, kMove, 0, 0, nullptr, 0, nullptr, 2, before);
-  VkImageCopy all{};
-  all.srcSubresource = all.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-  all.extent = {on.size.width, on.size.height, 1};
-  vk.vkCmdCopyImage(commands, image, kSource, g_copy.image, kDest, 1, &all);
-  const VkImageMemoryBarrier after[2] = {Turn(image, kSource, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT),
-                                         Turn(g_copy.image, kDest, kRead, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT)};
-  vk.vkCmdPipelineBarrier(commands, kMove, kShade | kOut, 0, 0, nullptr, 0, nullptr, 2, after);
+  // What a shader could read has to be readable, also when nothing was drawn there.
+  const auto idle = [&](const Picture& p) {
+    const VkImageMemoryBarrier b = Turn(p.image, VK_IMAGE_LAYOUT_UNDEFINED, kRead, 0, VK_ACCESS_SHADER_READ_BIT);
+    vk.vkCmdPipelineBarrier(commands, kPainting | kShading, kShading, 0, 0, nullptr, 0, nullptr, 1, &b);
+  };
+  const auto draw = [&](const Picture& to, Kind kind, Set set, const auto& c) { Fill(commands, g_pass, to.frame, to.size, g_draws[kind], st.sets[set], c); };
+  const auto cut = [&] { if (next) commands = (*next)(commands); };
+  Keep(commands, image, layout, st.copy);  // the picture as the game finished it
+  if (s.smooth) {
+    const float c[2] = {1 / wide, 1 / high};
+    Fill(commands, pass, frame, on.size, g_draws[&st == &g_file ? kSmoothFile : kSmooth], st.sets[kSteps], c);
+    Keep(commands, drawn, drawn_layout, st.copy);
+    cut();
+  }
 
   // A flat menu draws no depth: what is left is from the scene before it.
-  const bool depth = g_depth_since && g_presents > g_depth_since + 4 && g_presents < g_depth_last + 10, lens = s.focus && depth, shade = s.shaded > 0 && depth, world = shade || (s.fog && depth);
+  const bool depth = g_depth_since && g_presents > g_depth_since + 4 && g_presents < g_depth_last + 10, lens = s.focus && depth, shade = (s.shaded > 0 || s.bounce > 0) && depth, world = shade || (s.fog && depth);
   const float unproject[2] = {1 / s.far_plane - 1 / s.near_plane, 1 / s.near_plane}, half = std::tan(std::clamp(s.fov, 5.f, 150.f) * kPi / 360);
   if (shade) {
-    const float c[6] = {unproject[0], unproject[1], half, half * high / wide, 1.f / g_depth.size.width, 1.f / g_depth.size.height};
-    Fill(commands, g_pass, g_shaded.frame, g_shaded.size, g_shade, kCorners, c);
+    const float c[7] = {unproject[0], unproject[1], half, half * high / wide, 1.f / g_depth.size.width, 1.f / g_depth.size.height, s.bounce > 0 ? 1.f : 0.f};
+    draw(st.shaded, kShade, kCorners, c);
+    cut();
   } else if (world) {
-    // Bound all the same, so it has to be readable.
-    const VkImageMemoryBarrier idle = Turn(g_shaded.image, VK_IMAGE_LAYOUT_UNDEFINED, kRead, 0, VK_ACCESS_SHADER_READ_BIT);
-    vk.vkCmdPipelineBarrier(commands, kOut | kShade, kShade, 0, 0, nullptr, 0, nullptr, 1, &idle);
+    idle(st.shaded);
   }
   if (world) {
     const World& w = look.world;
-    const float c[10] = {w.fog_colour[0], w.fog_colour[1], w.fog_colour[2], s.fog ? w.fog_strength : 0, unproject[0], unproject[1], half, half * high / wide, w.fog_distance, shade ? s.shaded : 0};
-    Fill(commands, g_pass, g_fogged.frame, on.size, g_world, kWorld, c);
+    const float c[11] = {w.fog_colour[0], w.fog_colour[1], w.fog_colour[2], s.fog ? w.fog_strength : 0, unproject[0], unproject[1], half, half * high / wide, w.fog_distance, shade ? s.shaded : 0, shade ? s.bounce * 1.6f : 0};
+    draw(st.fogged, kWorld, kDistant, c);
+    cut();
   }
   if (lens) {
     struct {
-      float texel[2], unproject[2], focus, circle, limit, grow, space, zone, front, back, shape, lights;
+      float texel[2], unproject[2], focus, circle, limit, grow, space, zone, front, back, shape, lights, scale;
     } c;
     c.texel[0] = 1 / wide, c.texel[1] = 1 / high;
     c.unproject[0] = unproject[0], c.unproject[1] = unproject[1];
@@ -529,31 +605,65 @@ bool Record(const Target& on, VkCommandBuffer commands, VkImage image, VkFramebu
     const float length = 18 / half, sharp = std::max(c.focus * 1000, length * 1.5f);
     c.circle = length * length / (look.aperture * (sharp - length)) / 36 * wide / 2;
     const float most = 0.045f * high;  // of the picture's height
-    c.zone = std::max(look.zone, 0.f), c.front = look.front, c.back = look.back, c.shape = std::round(look.shape), c.lights = look.lights;
+    c.zone = std::max(look.zone, 0.f), c.front = look.front, c.back = look.back, c.shape = std::round(look.shape), c.lights = look.lights, c.scale = larger;
     // Things nearer than the focus can blur more than what is far away.
     c.limit = std::min(most, std::max({c.circle * look.back, 3 * look.front * std::max(c.circle, 1.f), 1.f}));
-    c.grow = std::max(0.5f, c.limit * c.limit / 360);
+    c.grow = std::max(0.5f, c.limit * c.limit / (&st == &g_file ? 480 : 360));
     c.space = 2.5f * std::sqrt(c.grow);
-    Fill(commands, g_pass, g_gathered.frame, on.size, g_lens, world ? kLensFog : kLensPicture, c);
+    // By far the most work of all: in the file's picture strip by strip.
+    const float steps = wide * high * c.limit * c.limit / (2 * c.grow);
+    const std::uint32_t strips = next ? std::clamp(static_cast<std::uint32_t>(steps / 2.5e8f) + 1, 1u, 16u) : 1;
+    for (std::uint32_t i = 0; i < strips; ++i) {
+      const std::uint32_t from = on.size.height * i / strips, to = on.size.height * (i + 1) / strips;
+      const VkRect2D strip{{0, static_cast<std::int32_t>(from)}, {on.size.width, to - from}};
+      Fill(commands, i ? g_more_pass : g_pass, st.gathered.frame, on.size, g_draws[kLens], st.sets[world ? kLensFog : kLensPicture], c, &strip);
+      cut();
+    }
     const float fill[3] = {c.texel[0], c.texel[1], c.space};
-    Fill(commands, g_pass, g_light.frame, on.size, g_fill, kFill, fill);
+    draw(st.light, kFill, kClose, fill);
+    cut();
   }
-  if (look.bloom > 0) {
+  const bool rays = look.rays > 0 && s.sun > 0 && depth;
+  if (rays) {
     struct {
-      float texel[2], along[2], stored;
-    } c{{1 / wide, 1 / high}, {0, 0}, lens ? 0.f : 1.f};
-    Fill(commands, g_pass, g_glows[0].frame, g_glows[0].size, g_glow, lens ? kGlowLens : world ? kGlowFog : kGlowPicture, c);
-    c = {{1.f / g_glows[0].size.width, 1.f / g_glows[0].size.height}, {1, 0}, 0};
-    Fill(commands, g_pass, g_glows[1].frame, g_glows[1].size, g_glow, kGlowAcross, c);
-    c.along[0] = 0, c.along[1] = 1;
-    Fill(commands, g_pass, g_glows[0].frame, g_glows[0].size, g_glow, kGlowDown, c);
+      float sun[2], unproject[2], reach, sky, aspect, second;
+    } c{{s.sun_x, s.sun_y}, {unproject[0], unproject[1]}, 0.25f + 0.75f * look.rays_length, s.far_plane, wide / high, 0};
+    draw(st.rays[0], kRays, world ? kRaysFog : kRaysPicture, c);
+    c.second = 1;
+    draw(st.rays[1], kRays, kRaysSoft, c);
+    cut();
   } else {
-    // Bound all the same, so it has to be readable.
-    const VkImageMemoryBarrier idle = Turn(g_glows[0].image, VK_IMAGE_LAYOUT_UNDEFINED, kRead, 0, VK_ACCESS_SHADER_READ_BIT);
-    vk.vkCmdPipelineBarrier(commands, kOut | kShade, kShade, 0, 0, nullptr, 0, nullptr, 1, &idle);
+    idle(st.rays[1]);
   }
+  const bool glow = look.bloom > 0 || look.halation > 0 || look.clarity != 0, reaching = look.bloom > 0 && look.bloom_size > 0;
+  if (glow) {
+    struct {
+      float texel[2], along[2], tint[4], from[2];
+    } c{{1 / wide, 1 / high}, {0, 0}, {std::exp2(look.bloom_warmth * 0.7f), 1, std::exp2(-look.bloom_warmth * 1.1f), lens ? 0.f : 1.f}, {0.35f * std::exp2(look.bloom_from * 2), 2.2f * std::exp2(look.bloom_from * 1.4f)}};
+    // A large picture is read with wider steps, so that nothing falls between them.
+    c.texel[0] *= wide / st.glows[0].size.width / 4, c.texel[1] *= high / st.glows[0].size.height / 4;
+    const auto blur = [&](const Picture (&p)[2], Set across, Set down) {
+      c = {{1.f / p[0].size.width, 1.f / p[0].size.height}, {1, 0}, {1, 1, 1, 0}, {0, 0}};
+      draw(p[1], kGlow, across, c);
+      c.along[0] = 0, c.along[1] = 1;
+      draw(p[0], kGlow, down, c);
+    };
+    draw(st.glows[0], kGlow, lens ? kGlowLens : world ? kGlowFog : kGlowPicture, c);
+    blur(st.glows, kGlowAcross, kGlowDown);
+    if (reaching) {
+      c = {{1.f / st.glows[0].size.width, 1.f / st.glows[0].size.height}, {0, 0}, {1, 1, 1, 0}, {0, 0}};
+      draw(st.wides[0], kGlow, kWideFrom, c);
+      blur(st.wides, kWideAcross, kWideDown);
+    }
+  } else {
+    idle(st.glows[0]);
+  }
+  if (!reaching) idle(st.wides[0]);
+  cut();
   struct {
-    float balance[4], lift[4], gamma[4], gain[4], lut_size, vignette, grain, bloom, seed, bars, shoulder, aspect, crisp;
+    float balance[4], lift[4], gamma[4], gain[4], bloom, seed, bars, shoulder;
+    std::uint32_t vignette, grain, clear, glows, tones, lens, more;
+    float scale;
   } c{};
   const float light = std::exp2(look.exposure);
   c.balance[0] = light * std::exp2(look.temperature * 0.45f + look.tint * 0.12f);
@@ -568,21 +678,110 @@ bool Record(const Target& on, VkCommandBuffer commands, VkImage image, VkFramebu
   c.lift[3] = look.contrast * (look.contrast > 0 ? 1.2f : 0.9f);
   c.gamma[3] = look.saturation * (look.saturation > 0 ? 1.5f : 1.f);
   c.gain[3] = g_table_size && !look.lut.empty() ? look.lut_amount : 0;
-  c.lut_size = static_cast<float>(std::max(g_table_size, 1));
-  c.vignette = look.vignette, c.grain = look.grain, c.bloom = look.bloom * 0.7f;
+  c.bloom = look.bloom * 0.7f * (1 - 0.6f * look.bloom_size);
   c.seed = s.seed;
   c.bars = look.bars;
+  const float shine = rays ? look.rays * s.sun * 0.3f : 0;
+  c.vignette = Pair(look.vignette, look.vignette_size), c.grain = Pair(look.grain, look.grain_size), c.clear = Pair(s.crisp, s.clean), c.glows = Pair(look.bloom_size, look.halation);
+  c.tones = Pair(look.vibrance, look.split), c.lens = Pair(look.fringe, look.bend), c.more = Pair(look.clarity, shine);
+  c.scale = larger;
   // What white becomes. Above 1 the bright parts are bent, so that this is the new white.
-  c.shoulder = std::pow((1 + c.bloom) * std::max({c.balance[0], c.balance[1], c.balance[2]}), 1 / 2.2f) * (1 + std::max({c.gain[0], c.gain[1], c.gain[2]}));
-  c.aspect = wide / high;
-  c.crisp = s.crisp;
-  Fill(commands, on.pass, frame, on.size, g_grade, lens ? kGradeLens : world ? kGradeFog : kGradePicture, c);
+  c.shoulder = std::pow((1 + look.bloom * 0.7f) * std::max({c.balance[0], c.balance[1], c.balance[2]}), 1 / 2.2f) * (1 + std::max({c.gain[0], c.gain[1], c.gain[2]}));
+  Fill(commands, pass, frame, on.size, g_draws[&st == &g_file ? kGradeFile : kGrade], st.sets[lens ? kGradeLens : world ? kGradeFog : kGradePicture], c);
+}
+
+Settings Asked(std::shared_ptr<const Lut>& lut, bool& new_lut) {
+  std::lock_guard lock(g_asking);
+  lut = g_asked_lut;
+  new_lut = !g_broken && std::exchange(g_new_lut, false);
+  return g_asked;
+}
+}  // namespace
+
+bool Record(const Target& on, VkCommandBuffer commands, VkImage image, VkFramebuffer frame) {
+  {
+    std::lock_guard lock(g_depth_lock);
+    if (g_biggest) g_needed = std::exchange(g_biggest, 0);
+#ifdef DOLLY_DEV
+    g_seen_before = std::exchange(g_seen, {});
+    g_nth = 0;
+#endif
+  }
+  if (!Wanted()) return false;
+  std::shared_ptr<const Lut> lut;
+  bool new_lut;
+  const Settings s = Asked(lut, new_lut);
+  if (!s.active) {  // changed just now
+    std::lock_guard lock(g_asking);
+    g_new_lut = g_new_lut || new_lut;
+    return false;
+  }
+  g_on = on;
+  if (!Ready(on, lut, new_lut, g_window)) return g_broken = true, false;
+  Paint(on, g_window, s, commands, image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, on.pass, frame, image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
   return true;
+}
+
+// The same picture as on the window, as large as the game draws it.
+VkImage RecordBig(const Target& on, VkCommandBuffer& commands, VkExtent2D& size, const Next& next) {
+  if (g_broken) return VK_NULL_HANDLE;
+  g_on = on;
+  g_big_used = g_presents;
+  VkImage from;
+  {
+    std::lock_guard lock(g_depth_lock);
+    if (!g_big_wanted.width) return VK_NULL_HANDLE;
+    if (!g_big.image || g_big.size.width != g_big_wanted.width || g_big.size.height != g_big_wanted.height) {
+      if (g_big.image) g_old.push_back({g_big, g_presents + 30});
+      g_big = {};
+      g_big_copies = g_big_since = 0;
+      if (!Make(g_big, on.format, g_big_wanted, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) Free(g_big);
+      return VK_NULL_HANDLE;
+    }
+    // Recorded is not drawn yet.
+    if (g_big_copies && !g_big_since) g_big_since = g_presents;
+    if (!g_big_since || g_presents < g_big_since + 4) return VK_NULL_HANDLE;
+    from = g_big.image, size = g_big.size;
+  }
+  Target large = on;
+  large.size = size;
+  // The window's picture may be drawn with the table on hand already, so another one waits for the next picture.
+  Settings s;
+  std::shared_ptr<const Lut> lut;
+  {
+    std::lock_guard lock(g_asking);
+    s = g_asked, lut = g_asked_lut;
+    if (!g_table.image) g_new_lut = false;
+  }
+  // Without room for it the file gets the window's picture.
+  if (!Ready(large, lut, false, g_file)) {
+    for (Picture* p : g_file.All()) Free(*p);
+    return VK_NULL_HANDLE;
+  }
+  Paint(large, g_file, s, commands, from, kSource, g_file_pass, g_file.out.frame, g_file.out.image, kSource, &next);
+  return g_file.out.image;
+}
+
+// Counts the pictures, and gives the room for large ones back when no file is made any more.
+void Tend(VkQueue queue) {
+  ++g_presents;
+  std::erase_if(g_old, [](Old& o) { return o.until <= g_presents ? Free(o.picture), true : false; });
+  if (g_big_on || !g_on.device || g_presents < g_big_used + 60) return;
+  if (g_file.copy.image) {
+    vk.vkQueueWaitIdle(queue);
+    for (Picture* p : g_file.All()) Free(*p);
+  }
+  std::lock_guard lock(g_depth_lock);
+  if (g_big.image) g_old.push_back({g_big, g_presents + 30});
+  g_big = {};
+  g_big_wanted = {};
+  g_big_copies = g_big_since = 0;
 }
 
 void DropSized() {
   if (!g_on.device) return;
-  for (Picture* p : {&g_copy, &g_shaded, &g_fogged, &g_gathered, &g_light, &g_glows[0], &g_glows[1]}) Free(*p);
+  for (Stage* st : {&g_window, &g_file})
+    for (Picture* p : st->All()) Free(*p);
 }
 
 void Drop(bool idle) {
@@ -593,14 +792,16 @@ void Drop(bool idle) {
     for (Old& o : g_old) Free(o.picture);
     std::lock_guard lock(g_depth_lock);
     Free(g_depth);
+    Free(g_big);
   }
   g_old.clear();
   Free(g_table);
   if (g_upload) vk.vkDestroyBuffer(g_on.device, g_upload, nullptr);
   if (g_upload_memory) vk.vkFreeMemory(g_on.device, g_upload_memory, nullptr);
-  for (VkPipeline p : {g_shade, g_world, g_lens, g_fill, g_glow, g_grade})
+  for (VkPipeline p : g_draws)
     if (p) vk.vkDestroyPipeline(g_on.device, p, nullptr);
-  if (g_pass) vk.vkDestroyRenderPass(g_on.device, g_pass, nullptr);
+  for (VkRenderPass p : {g_pass, g_more_pass, g_file_pass})
+    if (p) vk.vkDestroyRenderPass(g_on.device, p, nullptr);
   if (g_shape) vk.vkDestroyPipelineLayout(g_on.device, g_shape, nullptr);
   if (g_pool) vk.vkDestroyDescriptorPool(g_on.device, g_pool, nullptr);
   if (g_layout) vk.vkDestroyDescriptorSetLayout(g_on.device, g_layout, nullptr);

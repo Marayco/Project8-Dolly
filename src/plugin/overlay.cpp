@@ -64,7 +64,15 @@ std::string g_shot;
 HANDLE g_shot_done = nullptr;
 #endif
 
+// What is drawn for a file larger than the window, in as many pieces as it takes.
+struct Large {
+  std::vector<VkCommandBuffer> commands;
+  VkFence fence = VK_NULL_HANDLE;
+} g_large;
+
 void DropImages() {
+  if (g_large.fence) vk.vkWaitForFences(g_device, 1, &g_large.fence, VK_TRUE, 1'000'000'000), vk.vkDestroyFence(g_device, g_large.fence, nullptr);
+  g_large = {};
   for (Turn& t : g_turns)
     if (t.fence) vk.vkWaitForFences(g_device, 1, &t.fence, VK_TRUE, 1'000'000'000), vk.vkDestroyFence(g_device, t.fence, nullptr);
   g_turns.clear();
@@ -242,7 +250,7 @@ bool Copy(VkCommandBuffer commands, VkImage image, VkExtent2D size, VkImageLayou
   vk.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &read, 0, nullptr);
   return true;
 }
-bool Copied(VkFence fence) { return Ok(vk.vkWaitForFences(g_device, 1, &fence, VK_TRUE, 2'000'000'000)); }
+bool Copied(VkFence fence, std::uint64_t longest = 2'000'000'000) { return Ok(vk.vkWaitForFences(g_device, 1, &fence, VK_TRUE, longest)); }
 
 #ifdef DOLLY_DEV
 Reader g_look_at;
@@ -266,9 +274,50 @@ void WriteShot() {
 }
 #endif
 
+// Films the picture at the size the game draws it, after what the window shows has been sent off.
+void FilmLarge(const effects::Target& target, bool red_first) {
+  Large& l = g_large;
+  if (!l.fence) {
+    const VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
+    l.commands.resize(32);
+    const VkCommandBufferAllocateInfo commands{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, g_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, static_cast<std::uint32_t>(l.commands.size())};
+    if (!Ok(vk.vkAllocateCommandBuffers(g_device, &commands, l.commands.data())) || !Ok(vk.vkCreateFence(g_device, &fence, nullptr, &l.fence)))
+      return l = {}, exporter::Fail("There was no memory left for the picture.");
+  }
+  if (!Copied(l.fence)) return;
+  std::size_t used = 0;
+  bool sent = true;
+  const auto send = [&](VkCommandBuffer c, VkFence fence) {
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &c;
+    sent = Ok(vk.vkEndCommandBuffer(c)) && Ok(vk.vkQueueSubmit(target.queue, 1, &submit, fence)) && sent;
+  };
+  const effects::Next next = [&](VkCommandBuffer done) {
+    if (used == l.commands.size()) return done;  // then the rest is one piece
+    if (done) send(done, VK_NULL_HANDLE);
+    const VkCommandBuffer c = l.commands[used++];
+    const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    sent = Ok(vk.vkResetCommandBuffer(c, 0)) && Ok(vk.vkBeginCommandBuffer(c, &begin)) && sent;
+    return c;
+  };
+  VkCommandBuffer commands = next(VK_NULL_HANDLE);
+  VkExtent2D size{};
+  const VkImage large = effects::RecordBig(target, commands, size, next);
+  const bool filmed = large && Copy(commands, large, size, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_film);
+  vk.vkResetFences(g_device, 1, &l.fence);
+  send(commands, l.fence);
+  if (!sent) return g_failed = true, exporter::Fail("The graphics card did not take the picture.");
+  if (!large) return static_cast<void>(exporter::Waits());  // it is on its way, or the file gets the window's
+  if (!filmed) return exporter::Fail("The picture could not be read from the graphics card.");
+  if (!Copied(l.fence, 10'000'000'000)) return exporter::Fail("The graphics card took too long.");
+  exporter::Take(static_cast<const std::uint8_t*>(g_film.at), static_cast<int>(size.width), static_cast<int>(size.height), red_first);
+}
+
 // Draws the interface over image index, after the game's own work on it. True when signal is what the present has to wait for now.
 bool Draw(VkQueue queue, const VkPresentInfoKHR& info, std::uint32_t index, VkSemaphore& signal) {
   std::lock_guard lock(g_ui);
+  if (!g_images.empty()) effects::Tend(queue);
   // Built for this very picture size, or not at all: the window may have changed since.
   ImDrawData* data = g_show ? ImGui::GetDrawData() : nullptr;
   if (data && (data->DisplaySize.x != g_size.width || data->DisplaySize.y != g_size.height)) data = nullptr;
@@ -285,11 +334,13 @@ bool Draw(VkQueue queue, const VkPresentInfoKHR& info, std::uint32_t index, VkSe
   if (!Ok(vk.vkWaitForFences(g_device, 1, &t.fence, VK_TRUE, 1'000'000'000))) return false;
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
   if (!Ok(vk.vkResetCommandBuffer(t.commands, 0)) || !Ok(vk.vkBeginCommandBuffer(t.commands, &begin))) return false;
-  if (effect) effects::Record({g_gpu, g_device, queue, g_format, g_size, g_pass}, t.commands, i.image, i.frame);
+  const effects::Target target{g_gpu, g_device, queue, g_format, g_size, g_pass};
+  if (effect) effects::Record(target, t.commands, i.image, i.frame);
   // Kept before the menu goes over it.
   const bool red_first = g_format == VK_FORMAT_R8G8B8A8_UNORM || g_format == VK_FORMAT_R8G8B8A8_SRGB, blue_first = g_format == VK_FORMAT_B8G8R8A8_UNORM || g_format == VK_FORMAT_B8G8R8A8_SRGB;
-  const bool filmed = film && g_can_read && (red_first || blue_first) && Copy(t.commands, i.image, g_size, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, g_film);
-  if (film && !filmed) exporter::Fail("The picture could not be read from the graphics card.");
+  const bool readable = red_first || blue_first, large = film && readable && exporter::WantsBig();
+  const bool filmed = film && !large && readable && g_can_read && Copy(t.commands, i.image, g_size, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, g_film);
+  if (film && !filmed && !large) exporter::Fail("The picture could not be read from the graphics card.");
   VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
   pass.renderPass = g_pass;
   pass.framebuffer = i.frame;
@@ -315,6 +366,7 @@ bool Draw(VkQueue queue, const VkPresentInfoKHR& info, std::uint32_t index, VkSe
     g_failed = true;
     return false;
   }
+  if (large) FilmLarge(target, red_first);
   if (filmed && Copied(t.fence)) exporter::Take(static_cast<const std::uint8_t*>(g_film.at), static_cast<int>(g_film.size.width), static_cast<int>(g_film.size.height), red_first);
 #ifdef DOLLY_DEV
   if (shown && Copied(t.fence)) WriteShot();

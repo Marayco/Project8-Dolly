@@ -6,6 +6,7 @@
 #include <memory>
 #include <sstream>
 
+#include "core/stock.h"
 #include "plugin/camera.h"
 #include "plugin/director.h"
 #include "plugin/effects.h"
@@ -18,6 +19,7 @@ namespace {
 constexpr std::uint32_t kInFrontend = 0x821C6840;  // the script command InFrontend: in the menus outside a level
 Look g_look;
 float g_focus = 5;
+float g_shape = 16 / 9.f;  // of the picture, width by height
 bool g_left = false;  // the game goes on for a few frames after Dolly let go of it
 
 bool UseLut(const std::string& name, std::string& problem) {
@@ -25,7 +27,10 @@ bool UseLut(const std::string& name, std::string& problem) {
   const auto names = director::Names("luts");
   std::string text;
   auto lut = std::make_shared<Lut>();
-  if (std::find(names.begin(), names.end(), name) == names.end() || !director::ReadFile(director::Folder() / "luts" / (name + ".cube"), text)) return problem = "The lookup table could not be opened.", false;
+  // Somebody's own table goes before one of Dolly's with the same name.
+  const bool own = std::find(names.begin(), names.end(), name) != names.end();
+  if (!own && Stock(name, *lut)) return effects::SetLut(std::move(lut)), g_look.lut = name, true;
+  if (!own || !director::ReadFile(director::Folder() / "luts" / (name + ".cube"), text)) return problem = "The lookup table could not be opened.", false;
   if (!lut->Load(text, problem)) return false;
   effects::SetLut(std::move(lut));
   g_look.lut = name;
@@ -100,6 +105,9 @@ bool Command(const std::string& line, std::string& reply) {
   return true;
 }
 
+void SetShape(int width, int height) {
+  if (width > 0 && height > 0) g_shape = static_cast<float>(width) / height;
+}
 void Frame(PPCContext& ctx, double clock, bool world) {
   if (g_left) return;
   effects::Settings s;
@@ -109,15 +117,26 @@ void Frame(PPCContext& ctx, double clock, bool world) {
   s.focus = g_look.on && g_look.focus;
   s.fog = g_look.world.fog != 0;
   // Menus and loading screens have no corners, and nothing on them wants sharpening.
-  if (world) s.crisp = quality::Get().crisp;
+  if (world) s.crisp = quality::Get().crisp, s.clean = quality::Get().clean, s.smooth = quality::Get().smooth != 0;
   // Behind some of its menus the game draws a skater and then covers him: his shade would show through.
-  if (world && !guest::Call(ctx, kInFrontend, {}).r3) s.shaded = quality::Get().shade;
-  s.active = s.focus || s.fog || s.shaded > 0 || s.crisp > 0 || s.look.Grades();
+  if (world && !guest::Call(ctx, kInFrontend, {}).r3) s.shaded = quality::Get().shade, s.bounce = quality::Get().bounce;
+  s.active = s.focus || s.fog || s.shaded > 0 || s.bounce > 0 || s.crisp > 0 || s.clean > 0 || s.smooth || s.look.Grades();
   if (s.active) {
     const camera::Shot shot = camera::Current();
     s.fov = shot.fov;
     camera::Planes(s.near_plane, s.far_plane);
     s.seed = static_cast<float>(std::fmod(std::floor(clock * 24) * 0.137, 7.0));  // new grain 24 times a second
+    if (Vec3 to; s.look.rays > 0 && world::Sun(to)) {
+      const Basis b = ToBasis(shot.angles);
+      const float ahead = Dot(b.back, to) * -1, half = std::tan(shot.fov * kPi / 360);
+      if (ahead > 0.05f) {
+        s.sun_x = 0.5f + 0.5f * Dot(b.right, to) / (ahead * half);
+        s.sun_y = 0.5f - 0.5f * Dot(b.up, to) / (ahead * half) * g_shape;
+        // Beside the picture it still shines in, less the further away it is.
+        const float beside = std::max({-s.sun_x, s.sun_x - 1, -s.sun_y, s.sun_y - 1, 0.f});
+        s.sun = std::clamp((ahead - 0.05f) / 0.3f, 0.f, 1.f) * std::clamp(1 - beside / 0.8f, 0.f, 1.f);
+      }
+    }
     if (s.focus) {
       Vec3 at;
       float skater = g_focus;

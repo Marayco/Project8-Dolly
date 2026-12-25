@@ -204,14 +204,14 @@ void SetView(PPCContext& ctx, bool own) {
 }
 
 bool Showing() { return director::Get().cinematic || exporter::Now().running; }
-std::string StartShow(PPCContext& ctx, bool film) {
+std::string StartShow(PPCContext& ctx, const std::string& line) {
   const Before before{true, g_menu, g_flying, g_clean, camera::Free(), director::Get().playing, director::Get().use_path, camera::Current()};
   std::string reply;
-  film ? exporter::Command(ctx, "export start", reply) : director::Command(ctx, "cinematic", reply);
+  if (!exporter::Command(ctx, line, reply)) director::Command(ctx, line, reply);
   if (!Showing()) return reply;
   g_before = before;
   if (g_menu) Hide();
-  camera::SetFree(false);
+  if (!exporter::Single()) camera::SetFree(false);
   g_clean = true;
   return reply;
 }
@@ -315,6 +315,7 @@ void Controls(PPCContext& ctx, const window::Input& in, const overlay::Focus& fo
   }
   fly.look_x = in.look_x;
   fly.look_y = in.look_y;
+  if (exporter::Now().running) fly = {}, g_turning = false;  // the camera holds still for the picture
   camera::Fly(fly, seconds);
   TellHotkeys();
   window::Set({g_menu, looking(), g_menu || g_clean || camera::Free() || director::Get().playing});
@@ -399,10 +400,11 @@ void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
   float real = g_applied;
   guest::ReadFloat(kSpeed, real);
   if (WorldSpeed() != g_applied || (real == 1 && g_applied != 1)) ApplySpeed(ctx);
-  static double clock = 0;
-  looks::Frame(ctx, director::Get().playing ? director::Get().clock : clock += seconds, world);
   int width = 0, height = 0;
   overlay::Size(width, height);
+  looks::SetShape(width, height);
+  static double clock = 0;
+  looks::Frame(ctx, director::Get().playing ? director::Get().clock : clock += seconds, world);
   quality::Frame(width, height);
 #ifdef DOLLY_DEV
   g_drawing = true;
@@ -649,7 +651,7 @@ std::string Execute(PPCContext& ctx, const std::string& line) {
   if (word == "fullscreen") return window::ToggleFullScreen(), Describe(ctx);
   if (word == "cinematic") {
     if (exporter::Now().running) return "error: Stop the export first.";
-    if (!g_before.on) return StartShow(ctx, false);
+    if (!g_before.on) return StartShow(ctx, "cinematic");
     // Stopped by hand: the take waits here.
     if (std::string reply; g_before.playing || g_before.menu) director::Command(ctx, "pause 1", reply), director::Command(ctx, Format("seek %.6f", director::Get().clock), reply);
     else director::Command(ctx, "play 0", reply);
@@ -679,7 +681,8 @@ std::string Execute(PPCContext& ctx, const std::string& line) {
     camera::Place(s);
     return Describe(ctx);
   }
-  if (line == "export start") return g_before.on ? "error: Stop the cinematic first." : StartShow(ctx, true);
+  if (line == "export start" && g_before.on) return "error: Stop the cinematic first.";
+  if ((line == "export start" || line == "export frame") && !g_before.on) return StartShow(ctx, line);
   std::string reply;
   return exporter::Command(ctx, line, reply) || quality::Command(line, reply) || looks::Command(line, reply) || director::Command(ctx, line, reply) ? reply : std::string("error: unknown command");
 }
@@ -870,7 +873,11 @@ std::string Command(const std::string& line) {
     });
   }
 #endif
-  return OnTitleThread([=](PPCContext& ctx) { return Execute(ctx, line); });
+  return OnTitleThread([=](PPCContext& ctx) {
+    const std::string reply = Execute(ctx, line);
+    if (reply.rfind("error: ", 0) != 0) ui::Noticed(line);
+    return reply;
+  });
 }
 
 bool Hook(kinhook::hooks::InlineHook& hook, const char* name, std::uint32_t function, guest::Func detour) {

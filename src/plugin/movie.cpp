@@ -55,19 +55,25 @@ bool Movie::Open(const std::filesystem::path& to, bool pictures, int width, int 
            SUCCEEDED(t->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709)) && SUCCEEDED(t->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235));
   };
   const auto rate = static_cast<UINT32>(std::clamp(0.35 * m.width * m.height * fps, 20e6, 150e6));
-  // The graphics card's own encoder when it will, or the one that comes with Windows.
-  for (const BOOL card : {TRUE, FALSE}) {
+  // The graphics card's own encoder when it will, or the one that comes with Windows. H.264 plays everywhere, but it ends at about
+  // 4K with 60 pictures a second; for more than that there is HEVC.
+  struct Way {
+    BOOL card;
+    const GUID& kind;
+    UINT32 profile;
+  };
+  for (const auto& [card, kind, profile] : {Way{TRUE, MFVideoFormat_H264, eAVEncH264VProfile_High}, Way{FALSE, MFVideoFormat_H264, eAVEncH264VProfile_High}, Way{TRUE, MFVideoFormat_HEVC, eAVEncH265VProfile_Main_420_8}}) {
     options.Reset(), out.Reset(), in.Reset(), m.writer.Reset();
     if (m.media && SUCCEEDED(MFCreateAttributes(&options, 3)) && SUCCEEDED(options->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, card)) &&
         SUCCEEDED(options->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE)) && SUCCEEDED(MFCreateSinkWriterFromURL(to.c_str(), nullptr, options.Get(), &m.writer)) &&
-        SUCCEEDED(MFCreateMediaType(&out)) && shape(out.Get(), MFVideoFormat_H264) && SUCCEEDED(out->SetUINT32(MF_MT_AVG_BITRATE, rate)) &&
-        SUCCEEDED(out->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High)) && SUCCEEDED(m.writer->AddStream(out.Get(), &m.stream)) &&
+        SUCCEEDED(MFCreateMediaType(&out)) && shape(out.Get(), kind) && SUCCEEDED(out->SetUINT32(MF_MT_AVG_BITRATE, rate)) &&
+        SUCCEEDED(out->SetUINT32(MF_MT_MPEG2_PROFILE, profile)) && SUCCEEDED(m.writer->AddStream(out.Get(), &m.stream)) &&
         SUCCEEDED(MFCreateMediaType(&in)) && shape(in.Get(), MFVideoFormat_NV12) && SUCCEEDED(m.writer->SetInputMediaType(m.stream, in.Get(), nullptr)) &&
         SUCCEEDED(m.writer->BeginWriting()))
       return true;
   }
   m.writer.Reset();
-  return problem = "The movie file could not be started.", false;
+  return problem = "This PC cannot make a movie of that size and speed. Choose fewer pictures a second, a smaller size, or save as pictures.", false;
 }
 
 namespace {

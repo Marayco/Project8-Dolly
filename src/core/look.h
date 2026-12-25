@@ -32,6 +32,14 @@ struct Look {
   float contrast = 0, saturation = 0, temperature = 0, tint = 0;
   float lift[4] = {}, gamma[4] = {}, gain[4] = {};  // red, green, blue, all
   float lut_amount = 1, vignette = 0, grain = 0, bloom = 0;
+  float bloom_size = 0, bloom_from = 0, bloom_warmth = 0;  // how far it reaches; how bright a thing has to be; its colour
+  float halation = 0;         // the red edge film gives to bright lights
+  float rays = 0, rays_length = 0.5f;  // of the sun, past what stands before the sky
+  float clarity = 0;          // what sets a place apart from its surroundings
+  float vibrance = 0;         // saturation, most of all where there is little
+  float split = 0;            // cold shadows against warm highlights, or the other way round
+  float fringe = 0, bend = 0; // of a lens: colours that part, and lines that bend
+  float vignette_size = 0, grain_size = 0;
   float bars = 0;             // the film's shape, 2.39 for scope; 0 fills the screen
   World world;
 

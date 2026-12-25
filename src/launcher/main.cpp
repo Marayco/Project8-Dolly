@@ -101,7 +101,8 @@ int Play(const std::filesystem::path& folder) {
     std::wstring line = L"\"" + (folder / L"thps_p8_gui.exe").wstring() + L"\" --play";
     STARTUPINFOW start{sizeof start};
     PROCESS_INFORMATION made{};
-    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, folder.c_str(), &start, &made)) return Fail("The Project 8 launcher could not be started.");
+    // Both of the port's launchers are console programs. They share this one, and nobody needs to see it.
+    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, folder.c_str(), &start, &made)) return Fail("The Project 8 launcher could not be started.");
     CloseHandle(made.hThread);
     CloseHandle(made.hProcess);
   }

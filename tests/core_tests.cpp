@@ -9,6 +9,7 @@
 #include "core/history.h"
 #include "core/look.h"
 #include "core/quality.h"
+#include "core/stock.h"
 #include "core/shadow_shader.h"
 #include "core/path.h"
 #include "core/take.h"
@@ -182,6 +183,7 @@ static void TestQuality() {
   CHECK(PresetOf(a) == 0 && PresetOf(kPreset[2].quality) == 2);
   CHECK(a.Set("size", 150) && a.Set("shade", 5) && a.shade == 1 && a.Set("textures", 1) && !a.Set("nothing", 1) && PresetOf(a) == -1);
   CHECK(a.Set("shadows", 3) && a.shadows == 4 && a.Set("shadows", 2) && a.shadows == 2 && a.Set("shadows", -5) && a.shadows == 1 && a.Set("shadows", 4));
+  CHECK(a.Set("textures", 7) && a.textures == 2 && a.Set("bounce", 0.4f) && a.Set("clean", 2) && a.clean == 1 && a.Set("smooth", 1));
   b.Load(a.Save());
   CHECK(a == b);
   for (const Preset& p : kPreset) b.Load(p.quality.Save()), CHECK(b == p.quality);
@@ -210,6 +212,26 @@ static void TestLook() {
   CHECK(!b.Load("hello", problem) && !problem.empty() && b == kept);
   CHECK(!b.Load("project8-dolly-look 1\nexposure much\n", problem) && !b.Load("project8-dolly-look 1\nshine 1\n", problem) && b == kept);
   CHECK(b.Load("project8-dolly-look 1\nexposure 99\n", problem) && b.exposure == 4);
+
+  // Everything new is off, so an old look opens as it was.
+  CHECK(b.Load("project8-dolly-look 1\nbloom 0.4\nvignette 0.5\n", problem));
+  Look old;
+  old.bloom = 0.4f, old.vignette = 0.5f;
+  CHECK(b == old);
+  for (const char* name : StockNames()) {
+    Lut stock;
+    CHECK(Stock(name, stock) && stock.size == 33 && stock.values.size() == 33u * 33 * 33 * 3);
+    // Greys get brighter from step to step, whatever happens to colours, and dark stays dark.
+    float last = -1;
+    for (int i = 0; i < 33; ++i) {
+      const float* c = &stock.values[static_cast<std::size_t>(i) * (1 + 33 + 33 * 33) * 3];
+      const float bright = 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
+      CHECK(bright > last && (i || bright < 0.13f));
+      last = bright;
+    }
+  }
+  Lut none;
+  CHECK(!Stock("None", none) && !Stock("", none));
 
   const std::string two = "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
   Lut l;

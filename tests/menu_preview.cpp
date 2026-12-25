@@ -49,7 +49,7 @@ const Look& Get() { return g_look; }
 float FocusNow() { return 4; }
 }  // namespace dolly::looks
 namespace dolly::exporter {
-static Settings g_settings;
+static Settings g_settings{60, 1, false, 0, true};
 static Status g_now;
 const Settings& Get() { return g_settings; }
 Status Now() { return g_now; }
@@ -171,6 +171,8 @@ int main(int argc, char** argv) {
   stage.locked = 0xFFFC0000 & ~(1ull << 23);
   stage.run = [](const std::string&) { return std::string("ok"); };
   if (has("focus")) g_look.focus = true, g_look.on_skater = false, g_look.distance = 3.2f, g_look.aperture = 2, g_look.exposure = 0.4f, g_look.contrast = 0.2f, g_look.lut = "low chase", g_look.bars = 2.39f;
+  if (has("still")) dolly::exporter::g_settings.part = 2;
+  if (has("effects")) g_look.bloom = 0.4f, g_look.grain = 0.2f, g_look.vignette = 0.3f, g_look.rays = 0.5f, g_look.lut = "Warm print";
   if (has("exporting")) dolly::exporter::g_now = {true, 214, 630, 48.4, "", ""};
   if (has("palette")) dolly::ui::Do(stage, "palette");
   if (has("say")) dolly::ui::Say("Dolly is ready. Press [@free-camera] to fly the camera");

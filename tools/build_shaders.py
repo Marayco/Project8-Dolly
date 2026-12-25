@@ -9,7 +9,7 @@ folder = pathlib.Path(__file__).resolve().parent.parent / "src" / "shaders"
 out = ["#pragma once", "// Made by tools/build_shaders.py. Do not edit.",
        "// The grain and the sharpening in kGrade follow work by David Hoskins and by Advanced Micro Devices, both MIT licence. See THIRD_PARTY_NOTICES.md.",
        "#include <cstdint>", "", "namespace dolly::shaders {"]
-for name in ("screen.vert", "shade.frag", "world.frag", "lens.frag", "fill.frag", "glow.frag", "grade.frag"):
+for name in ("screen.vert", "smooth.frag", "shade.frag", "world.frag", "lens.frag", "fill.frag", "rays.frag", "glow.frag", "grade.frag"):
     with tempfile.TemporaryDirectory() as temp:
         made = pathlib.Path(temp) / "made"
         subprocess.run([sys.argv[1], "-V", "--target-env", "vulkan1.2", "-g0", "-Os", "-o", str(made), str(folder / name)], check=True, stdout=subprocess.DEVNULL)

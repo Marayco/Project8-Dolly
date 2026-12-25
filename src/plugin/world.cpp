@@ -112,6 +112,18 @@ void Hide(PPCContext& ctx, Crowd& crowd, bool hide, bool leave, const Here& find
 Crowd g_people, g_cars, g_skater{{}, true};
 }  // namespace
 
+bool Sun(Vec3& to) {
+  float d[4];
+  if (!guest::ReadFloats(kShadowDirection, d, 4)) return false;
+  to = {d[0], d[1], d[2]};
+  const float length = Length(to);
+  if (!(length > 1e-3f)) return false;
+  // Which way it points is told by the game's own, whose sun is up. Dolly's may have set.
+  const auto own = std::find_if(g_places.begin(), g_places.end(), [](const Place& p) { return p.at == kShadowDirection; });
+  to = to * (((own == g_places.end() ? to.y : own->own[1]) < 0 ? -1 : 1) / length);
+  return to.y > 0;
+}
+
 bool Hides(std::uint32_t object) {
   for (const Crowd* c : {&g_people, &g_cars, &g_skater})
     if (std::find(c->hidden.begin(), c->hidden.end(), object) != c->hidden.end()) return true;

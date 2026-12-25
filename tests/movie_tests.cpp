@@ -6,9 +6,11 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <string>
 #include <vector>
 
 #include "plugin/movie.h"
@@ -41,6 +43,20 @@ int main() {
     CHECK(m.Close(problem));
   }
   if (!problem.empty()) std::printf("problem: %s\n", problem.c_str());
+  // As large as the game can draw, at the fastest.
+  for (const auto [wide, high, fps] : {std::array{3840, 2160, 60}, std::array{3840, 2160, 120}, std::array{4096, 2304, 60}, std::array{4096, 2304, 120}}) {
+    dolly::Movie m;
+    const auto to = folder / ("large " + std::to_string(wide) + " " + std::to_string(fps) + ".mp4");
+    const std::vector<std::uint8_t> flat(static_cast<std::size_t>(wide) * high * 4, 90);
+    std::string why;
+    CHECK(m.Open(to, false, wide, high, fps, why));
+    const ULONGLONG start = GetTickCount64();
+    for (int i = 0; i < 8; ++i) CHECK(m.Add(flat.data(), why));
+    CHECK(m.Close(why) && std::filesystem::file_size(to) > 500);
+    std::printf("%d x %d at %d: %.0f ms a picture %s\n", wide, high, fps, (GetTickCount64() - start) / 8.0, why.c_str());
+    std::error_code ignored;
+    if (const char* keep = std::getenv("DOLLY_KEEP_MOVIES")) std::filesystem::copy(to, std::filesystem::path(keep) / to.filename(), ignored);
+  }
 
   (void)CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   (void)MFStartup(MF_VERSION);

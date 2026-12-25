@@ -18,7 +18,8 @@ namespace {
 constexpr std::uint32_t kSmallest = 0x826E5F94;  // things that cover less of the screen than this are left out
 
 Quality g_quality = kPreset[1].quality;
-bool g_left = false, g_started_sharp = false;
+bool g_left = false;
+int g_started = 0;  // how sharp the textures were when the game made its samplers
 
 // ---- the port's settings, through the runtime's own exports. The two results come back in memory, a pointer first.
 struct Setting {
@@ -107,12 +108,12 @@ std::filesystem::path File() {
 
 const Quality& Get() { return g_quality; }
 bool ShadowsStuck() { return g_quality.shadows > 1 && shadows::Stuck(); }
-bool NeedsRestart() { return (g_quality.textures != 0) != g_started_sharp || (g_started_sharp && !effects::Slanted()); }
+bool NeedsRestart() { return static_cast<int>(g_quality.textures) != g_started || (g_started && !effects::Slanted()); }
 
 void Load() {
   std::string text;
-  if (const auto file = File(); !file.empty() && director::ReadFile(file, text)) g_quality.Load(text);
-  effects::SetSlant(g_started_sharp = g_quality.textures != 0);
+  if (const auto file = File(); !file.empty() && director::ReadFile(file, text)) g_quality = {}, g_quality.Load(text);  // what an older file does not name stays off
+  effects::SetSlant(g_started = static_cast<int>(g_quality.textures));
   shadows::Set(static_cast<int>(g_quality.shadows));
 }
 
@@ -130,9 +131,9 @@ bool Command(const std::string& line, std::string& reply) {
   } else if (sub == "set" && in >> v) {
     ok = g_quality.Set(name, v);
   }
-  if (!ok) return reply = "error: say quality preset game, high or best, or quality set and size, textures, shadows, detail, shade or crisp", true;
+  if (!ok) return reply = "error: say quality preset game, high, best or extreme, or quality set and size, textures, shadows, detail, smooth, shade, bounce, clean or crisp", true;
   reply = g_quality.Save();
-  effects::SetSlant(g_quality.textures != 0);
+  effects::SetSlant(static_cast<int>(g_quality.textures));
   shadows::Set(static_cast<int>(g_quality.shadows));
   if (!(g_quality == before))
     if (const auto file = File(); file.empty() || !director::WriteFile(file, reply)) reply = "note: It works, but could not be saved for next time.";

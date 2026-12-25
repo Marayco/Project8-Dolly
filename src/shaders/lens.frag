@@ -16,6 +16,7 @@ layout(push_constant) uniform Constants {
   float front, back;  // how much blur what is nearer and what is further away get
   float shape;     // 0 round, 1 six blades, 2 tall, 3 a ring
   float lights;    // how much bright spots stand out
+  float scale;     // how many times larger than the window's this picture is
 } k;
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 light;
@@ -38,14 +39,14 @@ float Reach(vec2 to, float radius) {
 }
 vec3 Lit(vec2 at, float circle) {
   const vec3 c = ToLight(textureLod(picture, at, 0.0).rgb);
-  return c * (1.0 + k.lights * 5.0 * smoothstep(1.2, 5.0, max(c.r, max(c.g, c.b))) * smoothstep(2.0, 8.0, circle));
+  return c * (1.0 + k.lights * 5.0 * smoothstep(1.2, 5.0, max(c.r, max(c.g, c.b))) * smoothstep(2.0, 8.0, circle / k.scale));
 }
 
 void main() {
   const float here = Near(uv), own = Circle(here);
   vec3 sum = Lit(uv, own);
   float count = 1.0, angle = 0.0, reached = 0.0;
-  if (k.shape > 2.5 && own > 4.0) sum *= 0.25, count = 0.25;
+  if (k.shape > 2.5 && own > 4.0 * k.scale) sum *= 0.25, count = 0.25;
   for (float radius = sqrt(k.grow); radius < k.limit; radius += k.grow / radius) {
     angle += 2.39996323;
     const vec2 to = vec2(cos(angle), sin(angle)) * radius;

@@ -25,6 +25,7 @@ struct Stage {
 // key that is now.
 void Say(const std::string& text);
 bool Run(const Stage& stage, const std::string& command);  // says what went wrong
+void Noticed(const std::string& command);  // it was done without the menu
 bool HasSigns();                                           // something to show while the menu is closed
 void Draw(const Stage& stage, float scale);
 void Frame(const Stage& stage);  // once a drawn frame, shown or not: keeps what was just recorded and goes back to the game

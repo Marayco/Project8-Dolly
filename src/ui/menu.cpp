@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/roster.h"
+#include "core/stock.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "plugin/camera.h"
@@ -225,21 +226,10 @@ void NeedsDepth(const char* what) {
   const ULONGLONG now = GetTickCount64();
   if (effects::DepthSeen() || now > drawn + 500) since = now;  // it takes a moment to arrive
   drawn = now;
-  if (now > since + 1500) Hint(Format("%s needs anti-aliasing. Turn on 2x or 4x in the game's launcher.", what).c_str());
+  if (now > since + 1500) Hint(Format("%s anti-aliasing. Turn on 2x or 4x in the game's launcher.", what).c_str());
 }
-void LookList(const Stage& s) {
-  const Look look = looks::Get();
-  const auto set = [&](const char* name, float v) { Run(s, Format("look set %s %.4f", name, v)); };
-  // Most of it runs from -1 to 1, with nothing changed in the middle.
-  const auto amount = [&](const char* label, const char* name, float v, float low = -1) {
-    const float shown = std::round(v * 100);
-    if (Slider(label, v, low, 1, 0, Format(low < 0 && shown ? "%+.0f" : "%.0f", shown + 0.f))) set(name, low < 0 && std::fabs(v) < 0.015f ? 0 : v);
-  };
-  Title("LOOK");
-  if (Switch("Look", look.on, "On", "Off")) Run(s, Format("look on %d", !look.on));
-  if (!look.on) Hint("Off shows the game's own colours and focus. Nothing you set is lost.");
-  ImGui::BeginDisabled(!look.on);
-  Section("FOCUS");
+template <class Set>
+void FocusRows(const Stage& s, const Look& look, const Set& set) {
   const char* const sharp[] = {"Everything", "Skater", "Distance"};
   if (const int p = Choice("Sharp", sharp, 3, !look.focus ? 0 : look.on_skater ? 1 : 2); p >= 0) {
     Run(s, p ? "look focus 1" : "look focus 0");
@@ -260,14 +250,19 @@ void LookList(const Stage& s) {
     const char* const shapes[] = {"Round", "Six blades", "Tall", "Ring"};
     if (const int p = Stepper("Blur shape", shapes, 4, std::clamp(static_cast<int>(look.shape + 0.5f), 0, 3)); p >= 0) set("focus.shape", static_cast<float>(p));
     share("Bright spots", "focus.lights", look.lights, 1, 0);
-    NeedsDepth("Focus");
+    NeedsDepth("Focus needs");
   }
-  Section("COLOUR");
+}
+template <class Set, class Amount>
+void ColourRows(const Stage&, const Look& look, const Set& set, const Amount& amount) {
   if (float v = look.exposure; Slider("Exposure", v, -4, 4, 0, Format(std::fabs(v) < 0.005f ? "0" : "%+.2f", v))) set("exposure", std::fabs(v) < 0.06f ? 0 : v);
   amount("Contrast", "contrast", look.contrast);
   amount("Saturation", "saturation", look.saturation);
+  amount("Vibrance", "vibrance", look.vibrance);
+  amount("Clarity", "clarity", look.clarity);
   amount("Temperature", "temperature", look.temperature);
   amount("Tint", "tint", look.tint);
+  amount("Cold shadows, warm lights", "split", look.split);
   static int part = 0;
   const char* const parts[] = {"All", "Red", "Green", "Blue"};
   const char* const suffix[] = {"all", "red", "green", "blue"};
@@ -276,35 +271,73 @@ void LookList(const Stage& s) {
   amount("Shadows", Format("lift.%s", suffix[part]).c_str(), look.lift[at]);
   amount("Middle", Format("gamma.%s", suffix[part]).c_str(), look.gamma[at]);
   amount("Highlights", Format("gain.%s", suffix[part]).c_str(), look.gain[at]);
-  {
-    std::vector<const char*> names{"None"};
-    int now = 0;
-    for (const std::string& n : g_luts) {
-      if (n == look.lut) now = static_cast<int>(names.size());
-      names.push_back(n.c_str());
-    }
-    if (const int p = Stepper("Colour table", names.data(), static_cast<int>(names.size()), now); p >= 0) {
-      if (names.size() == 1) Say("Put .cube files in Dolly's luts folder. FILES opens it.");
-      else Run(s, std::string("look lut ") + (p ? names[p] : "none"));
-    }
-    if (now) amount("Table strength", "lut.amount", look.lut_amount, 0);
-  }
-  Section("FILM");
-  amount("Glow", "bloom", look.bloom, 0);
-  amount("Vignette", "vignette", look.vignette, 0);
+}
+template <class Set, class Amount>
+void FilmRows(const Stage& s, const Look& look, const Set& set, const Amount& amount) {
+  // Dolly's own stocks, and after them the tables somebody put into its folder.
+  std::vector<const char*> names{"None"};
+  for (const char* n : StockNames())
+    if (std::find(g_luts.begin(), g_luts.end(), n) == g_luts.end()) names.push_back(n);
+  for (const std::string& n : g_luts) names.push_back(n.c_str());
+  int now = 0;
+  for (int i = 1; i < static_cast<int>(names.size()); ++i)
+    if (now == 0 && look.lut == names[i]) now = i;
+  if (const int p = Stepper("Film stock", names.data(), static_cast<int>(names.size()), now); p >= 0) Run(s, std::string("look lut ") + (p ? names[p] : "none"));
+  if (float v = look.lut_amount; now && Slider("Stock strength", v, 0, 1, 1, Format("%.0f", v * 100))) set("lut.amount", v);
   amount("Grain", "grain", look.grain, 0);
+  if (look.grain > 0) amount("Grain size", "grain.size", look.grain_size, 0);
+  amount("Red edge on lights", "halation", look.halation, 0);
+  amount("Vignette", "vignette", look.vignette, 0);
+  if (look.vignette > 0) amount("Vignette size", "vignette.size", look.vignette_size);
   constexpr float shapes[] = {0, 4 / 3.f, 1.85f, 2, 2.39f, 2.76f};
   const char* const shape_names[] = {"Whole screen", "4:3", "1.85", "2.00", "2.39", "2.76"};
   int shape = 0;
   for (int i = 1; i < 6; ++i)
     if (std::fabs(look.bars - shapes[i]) < 0.01f) shape = i;
   if (const int p = Stepper("Shape", shape_names, 6, shape); p >= 0) set("bars", shapes[p]);
+  Hint("More stocks: put .cube files in Dolly's luts folder. FILES opens it.");
+}
+template <class Set, class Amount>
+void LensRows(const Look& look, const Set& set, const Amount& amount) {
+  amount("Glow", "bloom", look.bloom, 0);
+  if (look.bloom > 0) {
+    amount("How far it reaches", "bloom.size", look.bloom_size, 0);
+    amount("Only from bright things", "bloom.from", look.bloom_from);
+    amount("Glow warmth", "bloom.warmth", look.bloom_warmth);
+  }
+  amount("Sun rays", "rays", look.rays, 0);
+  if (look.rays > 0) {
+    if (float v = look.rays_length; Slider("Ray length", v, 0, 1, 0.5f, Format("%.0f", v * 100))) set("rays.length", v);
+    Hint("Turn towards the sun to see them. WORLD moves it.");
+    NeedsDepth("Sun rays need");
+  }
+  amount("Colour fringe", "fringe", look.fringe, 0);
+  amount("Bent lines", "bend", look.bend);
+}
+void LookList(const Stage& s) {
+  const Look look = looks::Get();
+  const auto set = [&](const char* name, float v) { Run(s, Format("look set %s %.4f", name, v)); };
+  // Most of it runs from -1 to 1, with nothing changed in the middle.
+  const auto amount = [&](const char* label, const char* name, float v, float low = -1) {
+    const float shown = std::round(v * 100);
+    if (Slider(label, v, low, 1, 0, Format(low < 0 && shown ? "%+.0f" : "%.0f", shown + 0.f))) set(name, low < 0 && std::fabs(v) < 0.015f ? 0 : v);
+  };
+  Title("LOOK");
+  if (Switch("Look", look.on, "On", "Off")) Run(s, Format("look on %d", !look.on));
+  if (!look.on) Hint("Off shows the game's own colours and focus. Nothing you set is lost.");
+  static int page = 0;
+  const char* const pages[] = {"Focus", "Colour", "Film", "Lens"};
+  if (const int p = Choice("Show", pages, 4, page); p >= 0) page = p;
+  ImGui::BeginDisabled(!look.on);
+  if (page == 0) FocusRows(s, look, set);
+  if (page == 1) ColourRows(s, look, set, amount);
+  if (page == 2) FilmRows(s, look, set, amount);
+  if (page == 3) LensRows(look, set, amount);
   ImGui::EndDisabled();
   Look plain;
   plain.world = look.world;  // that has its own tab
   if (!(look == plain) && Action("Back to the game's own look", kRust)) Run(s, "look reset");
 }
-
 // Who skates. The list comes up under its row, and goes again with the choice.
 bool g_choosing = false;
 void SkaterRow(const Stage& s) {
@@ -357,7 +390,7 @@ void WorldList(const Stage& s) {
   if (Switch("Fog", world.fog != 0, "On", "Off")) set("fog", world.fog ? 0.f : 1.f);
   if (world.fog) {
     if (float v = world.fog_distance; LogSlider("Distance", v, 2, 1000, 120, Metres(v))) set("fog.distance", v);
-    NeedsDepth("Fog");
+    NeedsDepth("Fog needs");
     const auto part = [&](const char* label, const char* name, float v, float usual) {
       if (Slider(label, v, 0, 1, usual, Format("%.0f", v * 100))) set(name, v);
     };
@@ -408,7 +441,9 @@ void QualityList(const Stage& s) {
   }
   if (const int p = Stepper("Drawn at", size_words, 5, size); p >= 0) set("size", sizes[p]);
   if (size) Hint(Format("Drawn at %d x %d and made smaller, which smooths every edge.", w, h).c_str());
-  if (Switch("Sharp ground and walls", q.textures != 0, "On", "Off")) set("textures", q.textures != 0 ? 0.f : 1.f);
+  if (Switch("Smooth edges", q.smooth != 0, "On", "Off")) set("smooth", q.smooth != 0 ? 0.f : 1.f);
+  const char* const textures[] = {"Game's own", "Sharp", "Sharpest"};
+  if (const int p = Stepper("Ground and walls", textures, 3, std::clamp(static_cast<int>(q.textures), 0, 2)); p >= 0) set("textures", static_cast<float>(p));
   if (quality::NeedsRestart()) Hint("Changes when the game is next started.");
   const char* const shadows[] = {"Game's own", "2x finer", "4x finer"};
   if (const int p = Stepper("Shadows", shadows, 3, q.shadows > 3 ? 2 : q.shadows > 1 ? 1 : 0); p >= 0) set("shadows", p == 2 ? 4.f : p + 1.f);
@@ -419,8 +454,11 @@ void QualityList(const Stage& s) {
     if (Slider(label, v, 0, 1, 0, v < 0.005f ? "Off" : Format("%.0f", v * 100))) set(name, v < 0.015f ? 0 : v);
   };
   part("Shade in corners", "shade", q.shade);
-  if (q.shade > 0) NeedsDepth("Shade in corners");
+  if (q.shade > 0) NeedsDepth("Shade in corners needs");
+  part("Light from nearby things", "bounce", q.bounce);
+  if (q.bounce > 0 && q.shade <= 0) NeedsDepth("Light from nearby things needs");
   part("Sharpening", "crisp", q.crisp);
+  part("Clean skies", "clean", q.clean);
   Hint("This stays on while you skate, with Dolly closed too.");
 }
 
@@ -443,6 +481,12 @@ bool Unsaved(const director::Status& d, const Shelf& f) {
   if (&f == &g_paths) return !d.path->keys().empty() && d.path->Save() != g_kept_path;
   return !(looks::Get() == Look{}) && looks::Get().Save() != g_kept_look;
 }
+enum class Safe { Nothing, No, Yes };
+Safe SafeNow(const director::Status& d, const Shelf& f) {
+  if (Unsaved(d, f)) return Safe::No;
+  const bool there = &f == &g_takes ? d.frames != 0 : &f == &g_paths ? !d.path->keys().empty() : !(looks::Get() == Look{});
+  return there ? Safe::Yes : Safe::Nothing;
+}
 // Undo can bring back the path or the look from before another was opened. Then it is not that other file's any more, and
 // saving must not write it there.
 struct Opened {
@@ -457,7 +501,20 @@ void Remember(const Shelf& f) {
 void Kept(const director::Status& d, const Shelf& f) {
   if (&f == &g_takes) g_kept_frames = d.frames, g_kept_length = d.length;
   else (&f == &g_paths ? g_kept_path : g_kept_look) = TextOf(f);
+  // The file holds this now, whatever undo brings back.
+  for (Opened& o : g_opened_files)
+    if (o.shelf == &f && !_stricmp(o.name.c_str(), f.open.c_str())) o.kept = TextOf(f);
   Remember(f);
+}
+// The file is gone. Undo can still bring back what was in it, but as something without a file.
+void Forget(const Shelf& f, const std::string& name) {
+  for (Opened& o : g_opened_files)
+    if (o.shelf == &f && !_stricmp(o.name.c_str(), name.c_str())) o.name.clear(), o.kept.clear();
+}
+// With no keys left, or nothing changed, what comes next is a new one, and must not be written over the old file.
+void Fresh() {
+  if (director::Get().path->keys().empty()) g_paths.open.clear(), g_kept_path.clear();
+  if (looks::Get() == Look{}) g_looks.open.clear(), g_kept_look.clear();
 }
 std::string FreeName(Shelf& f) {
   f.names = director::Names(f.folder);
@@ -485,7 +542,26 @@ void SaveAll(const Stage& s) {
   }
   std::string all;
   for (std::size_t i = 0; i < saved.size(); ++i) all += (i == 0 ? "Saved " : i + 1 == saved.size() ? " and " : ", ") + saved[i];
-  Say(!all.empty() ? all + "." : d.frames || !d.path->keys().empty() ? "Everything is saved already." : "There is nothing to save yet.");
+  const bool something = SafeNow(d, g_takes) != Safe::Nothing || SafeNow(d, g_paths) != Safe::Nothing || SafeNow(d, g_looks) != Safe::Nothing;
+  Say(!all.empty() ? all + "." : something ? "Everything is saved already." : "There is nothing to save yet.");
+}
+
+// A file that is gone does not keep anything safe.
+void CheckKept() {
+  static ULONGLONG looked = 0;
+  const ULONGLONG now = GetTickCount64();
+  if (now < looked + 2000) return;
+  looked = now;
+  for (Shelf* f : {&g_takes, &g_paths, &g_looks}) {
+    if (f->open.empty()) continue;
+    const auto names = director::Names(f->folder);
+    if (std::any_of(names.begin(), names.end(), [&](const std::string& n) { return !_stricmp(n.c_str(), f->open.c_str()); })) continue;
+    Forget(*f, f->open);
+    f->open.clear();
+    if (f == &g_takes) g_kept_frames = 0, g_kept_length = -1;
+    else (f == &g_paths ? g_kept_path : g_kept_look).clear();
+    g_refresh = true;
+  }
 }
 
 void StepBack(const Stage& s, bool back) {
@@ -504,9 +580,7 @@ bool Throw(const Stage& s, Shelf& f, const std::string& name) {
   // A recording that could not be saved is not that file, whatever was open before it.
   const bool open = !_stricmp(name.c_str(), f.open.c_str()) && (&f != &g_takes || !Unsaved(director::Get(), f));
   if (!Run(s, std::string("discard ") + f.folder + " " + name)) return false;
-  // Undo can still bring it back, but as something without a file.
-  for (Opened& o : g_opened_files)
-    if (o.shelf == &f && !_stricmp(o.name.c_str(), name.c_str())) o.name.clear(), o.kept.clear();
+  Forget(f, name);
   if (open) {
     f.open.clear();
     if (&f == &g_takes) Run(s, "play 0"), Run(s, "take close"), g_kept_frames = 0, g_kept_length = -1;
@@ -527,7 +601,10 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
   const auto ask = [&](int row) { f.asked = row, f.asked_at = GetTickCount64(); };
   const bool take = &f == &g_takes, unsaved = &f != &g_paths && Unsaved(d, f);  // a path can be had back with undo
   bool save = false;
+  const ImVec2 head = ImGui::GetCursorScreenPos();
   Section(f.title);
+  if (const Safe safe = SafeNow(d, f); safe != Safe::Nothing)
+    Write(ImGui::GetWindowDrawList(), head.x + ImGui::GetContentRegionAvail().x - kInset * g, head.y + 38 * g * 0.56f, 23 * g, safe == Safe::No ? kRed : kInk, safe == Safe::No ? "NOT SAVED" : "SAVED", Align::Right);
   // In the main menu there is something to save only when it was brought along.
   if (!s.lobby || (can_save && Unsaved(d, f))) {
     const Row r = Strip("name", false, false);
@@ -661,35 +738,50 @@ void FilesList(const Stage& s, const director::Status& d) {
 void ExportList(const Stage& s, const director::Status& d) {
   const exporter::Settings x = exporter::Get();
   Title("EXPORT");
-  const char* const parts[] = {"Camera path", "Whole take"};
-  if (const int p = Choice("Film", parts, 2, x.whole); p >= 0) Run(s, Format("export whole %d", p));
-  const char* const kinds[] = {"MP4 movie", "PNG pictures"};
-  if (const int p = Choice("Save as", kinds, 2, x.pictures); p >= 0) Run(s, Format("export pictures %d", p));
-  constexpr int rates[] = {24, 25, 30, 50, 60, 120};
-  const char* const rate_names[] = {"24", "25", "30", "50", "60", "120"};
-  int rate = 4;
-  for (int i = 0; i < 6; ++i)
-    if (x.fps == rates[i]) rate = i;
-  if (const int p = Stepper("Pictures a second", rate_names, 6, rate); p >= 0) Run(s, Format("export fps %d", rates[p]));
+  const char* const parts[] = {"Camera path", "Whole take", "This frame"};
+  if (const int p = Choice("Film", parts, 3, x.part); p >= 0) Run(s, Format("export part %d", p));
+  const bool frame = x.part == 2;
+  // As large as the game draws, or as the window.
+  const auto [wide, high] = DrawnSize(static_cast<int>(Screen().x), static_cast<int>(Screen().y), quality::Get().size);
+  const bool larger = wide > static_cast<int>(Screen().x), big = larger && x.big;
+  if (larger) {
+    const std::string window = Format("%.0f x %.0f", Screen().x, Screen().y), drawn = Format("%d x %d", wide, high);
+    const char* const sizes[] = {window.c_str(), drawn.c_str()};
+    if (const int p = Choice("Size", sizes, 2, x.big); p >= 0) Run(s, Format("export big %d", p));
+  }
+  if (!frame) {
+    const char* const kinds[] = {"MP4 movie", "PNG pictures"};
+    if (const int p = Choice("Save as", kinds, 2, x.pictures); p >= 0) Run(s, Format("export pictures %d", p));
+    constexpr int rates[] = {24, 25, 30, 50, 60, 120};
+    const char* const rate_names[] = {"24", "25", "30", "50", "60", "120"};
+    int rate = 4;
+    for (int i = 0; i < 6; ++i)
+      if (x.fps == rates[i]) rate = i;
+    if (const int p = Stepper("Pictures a second", rate_names, 6, rate); p >= 0) Run(s, Format("export fps %d", rates[p]));
+  }
   constexpr int moments[] = {1, 4, 8, 16, 32};
   const char* const moment_names[] = {"Off", "Draft", "Good", "Fine", "Finest"};
   int blur = 0;
   for (int i = 0; i < 5; ++i)
     if (x.blur == moments[i]) blur = i;
   if (const int p = Stepper("Motion blur", moment_names, 5, blur); p >= 0) Run(s, Format("export blur %d", moments[p]));
+  const std::string size = big ? Format("%d x %d", wide, high) : Format("%.0f x %.0f", Screen().x, Screen().y);
   const int count = exporter::Pictures();
-  if (count) {
+  if (frame) {
+    Hint(("What the camera sees now, as a PNG of " + size + ", without the menu. " + Word("frame") + " does it at any time, also while you look around.").c_str());
+    if (x.blur > 1 && !d.playing) Hint("Motion blur needs a take on screen.");
+    if (Action("Export this frame", kRust)) Run(s, "export start");
+  } else if (count) {
     // Seven drawn frames for each moment, 60 a second.
     const double seconds = count * x.blur * 7 / 60.0;
-    Hint(Format("%s of film at %.0f x %.0f, %d pictures. Takes about %s.", Clock(count / static_cast<double>(x.fps)).c_str(), Screen().x, Screen().y, count,
+    Hint(Format("%s of film at %s, %d pictures. Takes about %s.", Clock(count / static_cast<double>(x.fps)).c_str(), size.c_str(), count,
                 seconds < 90 ? Format("%.0f seconds", std::max(seconds, 1.0)).c_str() : Format("%.0f minutes", seconds / 60).c_str()).c_str());
+    // More than H.264 can hold.
+    if (!x.pictures && (big ? static_cast<double>(wide) * high : static_cast<double>(Screen().x) * Screen().y) * x.fps > 5.3e8) Hint("At this size and speed the movie is HEVC, which some programs cannot open.");
     if (Action("Export", kRust)) Run(s, "export start");
   } else {
     Hint(((d.frames ? "Add two keys to the camera path first, or film the whole take. " + Word("key") : "Record a line first, or open one under FILES. " + Word("record")) + (d.frames ? " adds a key." : " records.")).c_str());
   }
-  Section("ONE FRAME");
-  if (Action("Export this frame", kRust)) Run(s, "export frame");
-  Hint((Word("frame") + " does it too, also while you look around. Saves what the camera sees as a PNG, without the menu.").c_str());
   Section("FOLDER");
   if (Action("Open the Videos folder")) Run(s, "export folder");
 }
@@ -745,7 +837,10 @@ float Tabs(const Stage& s, const director::Status& d) {
   list->AddRectFilled({0, top + line}, {wide, top + line + height}, kNight);
   list->AddRectFilled({0, top + line + height}, {wide, top + 2 * line + height}, kRed);
   const char* const names[kTabs] = {"CAMERA", "PATH", "LOOK", "WORLD", "QUALITY", "FILES", "EXPORT", "SETTINGS"};
-  constexpr float pad = 31;
+  // A narrow window moves them closer together, so that the other end has room too.
+  float words_wide = 0;
+  for (const char* name : names) words_wide += Width(size, name, 1.5f * g) + 4 * g;
+  const float pad = std::clamp((wide / g - kMargin - kInset - words_wide / g - 500) / (2 * kTabs - 1), 13.f, 31.f);
   float x = (kMargin + kInset - pad) * g;
   for (int i = 0; i < kTabs; ++i) {
     if (s.lobby && !InLobby(i)) continue;
@@ -760,20 +855,52 @@ float Tabs(const Stage& s, const director::Status& d) {
     Write(list, x + w / 2, middle, chosen ? 34 * g : size, chosen || over ? kLight : s.flying ? IM_COL32(140, 186, 240, 190) : kSkyBlue, names[i], Align::Middle, 1.5f * g);
     x += w + 4 * g;
   }
-  if (s.flying) if (const std::string caps = Caps("pointer"); !caps.empty()) Keys(list, x + 12 * g, middle, 20 * g, caps);
+  if (s.flying) if (const std::string caps = Caps("pointer"); !caps.empty()) x += 12 * g + Keys(list, x + 12 * g, middle, 20 * g, caps);
   // What the picture is, at the other end.
   const char* const views[] = {"GAME CAMERA", "FREE CAMERA", "CAMERA PATH"};
   std::string text = std::string(views[View(d)]) + Format("  %.0f\xC2\xB0", camera::Current().fov);
   if (s.frozen) text += "  FROZEN";
   if (s.lobby) text = "MAIN MENU";
   float right = wide - (kMargin - 28) * g;
-  {
-    const float w = Width(size, text, 1.5f * g) + 56 * g;
-    if (s.flying) {
-      PaintLong(list, art::kSwatch, {right - w, top}, {right, top + 2 * line + height}, kRed);
+  const float view = Width(size, text, 1.5f * g) + 56 * g, letters = 25 * g;
+  // Whether everything is safe on disk. A click saves what is not.
+  std::string which, words, caps;
+  if (!d.recording) {
+    CheckKept();
+    for (const Shelf* f : {&g_takes, &g_paths, &g_looks}) {
+      const Safe safe = SafeNow(d, *f);
+      if (safe != Safe::Nothing && words.empty()) words = "ALL SAVED";
+      if (safe == Safe::No) which += (which.empty() ? "" : ", ") + std::string(f == &g_takes ? "TAKE" : f == &g_paths ? "PATH" : "LOOK");
     }
+    if (!which.empty()) words = "NOT SAVED: " + which, caps = Caps("save-film");
+  }
+  const bool unsaved = !which.empty();
+  const float star = unsaved ? 0 : 11 * g;
+  const auto need = [&] { return Width(letters, words, g) + (caps.empty() ? 0 : Keys(list, 0, 0, 17 * g, caps, true) + 10 * g) + 44 * g + (star > 0 ? 2 * star + 8 * g : 0); };
+  // A narrow window leaves out what matters less: which of them, then the keys, then what the picture is.
+  const auto tight = [&](float beside) { return !words.empty() && right - beside - 10 * g - need() < x + 8 * g; };
+  if (tight(view)) words = unsaved ? "NOT SAVED" : "SAVED";
+  if (tight(view)) caps.clear();
+  const bool alone = tight(view) && !s.flying;
+  if (tight(alone ? 0 : view)) words.clear();
+  if (s.flying || (right - view > x && (!alone || words.empty()))) {
+    if (s.flying) PaintLong(list, art::kSwatch, {right - view, top}, {right, top + 2 * line + height}, kRed);
     Write(list, right - 28 * g, middle, size, s.flying ? kLight : kSkyBlue, text, Align::Right, 1.5f * g);
-    right -= w;
+    right -= view;
+  }
+  if (!words.empty()) {
+    const float w = need(), left = right - 10 * g - w;
+    ImGui::SetCursorScreenPos({left, top + line});
+    ImGui::BeginDisabled(!unsaved);
+    const bool pressed = ImGui::InvisibleButton("saved", {w, height}), over = ImGui::IsItemHovered();
+    ImGui::EndDisabled();
+    if (unsaved) PaintLong(list, art::kSwatch, {left, top + 7 * g}, {left + w, top + 2 * line + height - 7 * g}, over ? kRed : kDeepRed);
+    float at = left + 22 * g;
+    if (star > 0) Paint(list, art::kStar, {at, middle - star}, {at + 2 * star, middle + star}, kSkyBlue), at += 2 * star + 8 * g;
+    at += Write(list, at, middle, letters, unsaved ? kLight : kSkyBlue, words, Align::Left, g);
+    if (!caps.empty()) Keys(list, at + 10 * g, middle, 17 * g, caps);
+    if (pressed) SaveAll(s);
+    right = left;
   }
   if (d.recording) {
     const std::string clock = "REC " + Clock(d.clock);
@@ -1140,6 +1267,18 @@ bool Run(const Stage& s, const std::string& command) {
   return ok;
 }
 
+// Something was opened or saved without the menu: from the main menu's trip into a level, or by a program.
+void Noticed(const std::string& line) {
+  const auto is = [&](Shelf& f, const std::string& start) {
+    if (line.rfind(start, 0) != 0) return;
+    f.open = line.substr(start.size());
+    Kept(director::Get(), f);
+    g_refresh = true;
+  };
+  for (Shelf* f : {&g_takes, &g_paths, &g_looks}) is(*f, std::string(f->word) + " load "), is(*f, std::string(f->word) + " save ");
+  is(g_takes, "go ");
+}
+
 bool HasSigns() {
   const director::Status d = director::Get();
   if (d.note != g_last_note) {
@@ -1155,6 +1294,7 @@ bool HasSigns() {
 
 void Frame(const Stage& s) {
   static bool recording = false;
+  Fresh();
   const director::Status d = director::Get();
   const bool before = std::exchange(recording, d.recording);
   if (d.recording && !before) g_takes.open.clear(), g_kept_until = 0;

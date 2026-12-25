@@ -117,7 +117,7 @@ Copyright (c) 2020 Advanced Micro Devices, Inc. All rights reserved.
 
 ### Formulas
 
-The turn for every pixel in `src/shaders/shade.frag` (interleaved gradient noise, 2014) and the curve for light that comes back from coloured things in `src/shaders/world.frag` (Practical Realtime Strategies for Accurate Indirect Occlusion, 2016) are by Jorge Jimenez and, for the second, his co-authors.
+The turn for every pixel in `src/shaders/shade.frag` (interleaved gradient noise, 2014) and the curve for light that comes back from coloured things in `src/shaders/world.frag` (Practical Realtime Strategies for Accurate Indirect Occlusion, 2016) are by Jorge Jimenez and, for the second, his co-authors. Smoothing the steps along edges in `src/shaders/smooth.frag` follows the idea of FXAA by Timothy Lottes (2009); the code is new.
 
 ## Libraries
 

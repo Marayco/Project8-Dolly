@@ -132,12 +132,13 @@ std::filesystem::path Folder() {
 }
 
 // On a thread of its own, because Windows may take its time.
-void OpenFolder(const std::filesystem::path& folder) {
+void OpenFolder(const std::filesystem::path& folder, const std::filesystem::path& chosen) {
   const HANDLE thread = CreateThread(nullptr, 0, [](void* p) -> DWORD {
-    const std::unique_ptr<std::wstring> at(static_cast<std::wstring*>(p));
-    ShellExecuteW(nullptr, L"open", at->c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    const std::unique_ptr<std::pair<std::wstring, std::wstring>> at(static_cast<std::pair<std::wstring, std::wstring>*>(p));
+    if (at->second.empty()) ShellExecuteW(nullptr, L"open", at->first.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    else ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + at->second + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
     return 0;
-  }, new std::wstring(folder.wstring()), 0, nullptr);
+  }, new std::pair<std::wstring, std::wstring>(folder.wstring(), chosen.wstring()), 0, nullptr);
   if (thread) CloseHandle(thread);
 }
 
