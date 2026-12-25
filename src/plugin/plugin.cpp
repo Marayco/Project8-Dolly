@@ -177,7 +177,7 @@ void SetMenu(PPCContext& ctx, bool on) {
   if (!on && director::Get().playing) Execute(ctx, "play 0");
   g_menu = on;
   g_flying = false;
-  if (on && window::PointerLocked()) ui::Say("The game holds the mouse. Turn off mouse control in its launcher to use the menu.");
+  if (on && window::PointerLocked()) ui::Say("The game holds the mouse. Start it without its own mouse control to use the menu.");
   g_clean = g_turning = g_has_own = false;
   SetFree(ctx, on && !g_lobby);
 }
@@ -635,7 +635,7 @@ std::string Execute(PPCContext& ctx, const std::string& line) {
     if (!(in >> on)) return "error: say 0 or 1";
     if (!g_menu) return Describe(ctx);
     if (g_flying = on != 0; on) SetFree(ctx, true);
-    else if (window::PointerLocked()) ui::Say("The game holds the mouse. Turn off mouse control in its launcher to use the menu.");
+    else if (window::PointerLocked()) ui::Say("The game holds the mouse. Start it without its own mouse control to use the menu.");
     return Describe(ctx);
   }
   if (word == "hide") return SetHidden(ctx, !g_clean), Describe(ctx);
@@ -936,6 +936,7 @@ DWORD WINAPI Main(void* self) {
   GetModuleFileNameW(static_cast<HMODULE>(self), path, MAX_PATH);
   g_log = _wfsopen(std::filesystem::path(path).replace_filename(L"dolly.log").c_str(), L"w", _SH_DENYWR);
   GetModuleFileNameW(nullptr, path, MAX_PATH);
+  Log("Project 8 Dolly " DOLLY_VERSION);
   if (const std::string problem = dolly::BuildProblem(std::filesystem::path(path).parent_path()); !problem.empty()) {
     Log("refused: %s", problem.c_str());
     return 1;
