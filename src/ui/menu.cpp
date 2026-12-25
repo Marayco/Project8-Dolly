@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/roster.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "plugin/camera.h"
@@ -304,12 +305,42 @@ void LookList(const Stage& s) {
   if (!(look == plain) && Action("Back to the game's own look", kRust)) Run(s, "look reset");
 }
 
+// Who skates. The list comes up under its row, and goes again with the choice.
+bool g_choosing = false;
+void SkaterRow(const Stage& s) {
+  Section("SKATER");
+  const Row r = Strip("skater", g_choosing);
+  const ImU32 ink = g_choosing ? kLight : kInk;
+  Label(r, s.lobby ? "Open takes with" : "On the board", ink);
+  const float x = r.b.x - kInset * g, t = 6 * g, up = g_choosing ? -t : t;
+  const char* const usual = s.lobby ? "Whoever skated it" : "Somebody else";
+  if (g_choosing) r.list->AddTriangleFilled({x - 2 * t, r.middle + t * 0.6f}, {x, r.middle + t * 0.6f}, {x - t, r.middle + up * 0.8f}, ink);
+  else r.list->AddTriangleFilled({x - 2 * t, r.middle - t * 0.6f}, {x - t, r.middle + up * 0.8f}, {x, r.middle - t * 0.6f}, r.hovered ? kRed : ink);
+  Write(r.list, x - 2 * t - 10 * g, r.middle, kText * g, ink, s.skater >= 0 ? kSkaters[s.skater].name : usual, Align::Right);
+  if (r.pressed) g_choosing = !g_choosing;
+  if (!g_choosing) return;
+  if (!s.lobby && !s.swap) return Hint("The career is for your own skater. In Free Skate it can be anybody.");
+  // Your own two, then everybody else.
+  std::vector<const char*> names;
+  std::vector<int> who;
+  int chosen = -1, locked = 0;
+  if (s.lobby) names.push_back(usual), who.push_back(-1);
+  for (int i = 0; i < kSkaterCount; ++i)
+    if (s.locked >> i & 1) ++locked;
+    else names.push_back(kSkaters[i].name), who.push_back(i);
+  for (int i = 0; i < static_cast<int>(who.size()); ++i)
+    if (who[i] == s.skater) chosen = i;
+  if (const int p = Names("who", names.data(), static_cast<int>(names.size()), chosen); p >= 0 && Run(s, std::string("skater ") + (who[p] < 0 ? "any" : kSkaters[who[p]].id))) g_choosing = false;
+  if (locked) Hint(Format("%d more can be unlocked in the career.", locked).c_str());
+}
+
 void WorldList(const Stage& s) {
   const World& world = looks::Get().world;
   const auto set = [&](const char* name, float v) { Run(s, Format("look set %s %.4f", name, v)); };
   // Lets go of nothing when it is close to it.
   const auto near_zero = [](float v, float range) { return std::fabs(v) < range * 0.015f ? 0 : v; };
   Title("WORLD");
+  SkaterRow(s);
   Section("SUN");
   if (float v = world.sun_turn; Slider("Direction", v, -180, 180, 0, Format(std::fabs(v) < 0.5f ? "0\xC2\xB0" : "%+.0f\xC2\xB0", v))) set("sun.turn", near_zero(v, 180));
   if (float v = world.sun_height; Slider("Height", v, -90, 90, 0, Format(std::fabs(v) < 0.5f ? "0\xC2\xB0" : "%+.0f\xC2\xB0", v))) set("sun.height", near_zero(v, 90));
@@ -618,6 +649,7 @@ void FilesList(const Stage& s, const director::Status& d) {
   // Somebody may be putting files into the folder just now.
   static ULONGLONG looked = 0;
   if (const ULONGLONG now = GetTickCount64(); now > looked + 2000) looked = now, g_refresh = true;
+  if (s.lobby) SkaterRow(s);
   ShelfList(s, d, g_takes, d.frames && !d.recording);
   ShelfList(s, director::Get(), g_paths, !d.path->keys().empty());
   ShelfList(s, director::Get(), g_looks, true);

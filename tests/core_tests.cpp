@@ -410,7 +410,7 @@ int main(int count, char** words) {
   {
     Take full = take;
     full.peopled = true;
-    full.place = "Z_Houses";
+    full.place = "Z_Houses", full.skater = 0xD32209F9;
     Actor walker{11, 22, 33, 44, 2, Role::Person};
     const std::size_t one = full.cast.Enter(walker), other_one = full.cast.Enter({5, 6, 7, 0, 0, Role::Car});
     const auto place = [](float yaw, Vec3 v) {
@@ -431,7 +431,7 @@ int main(int count, char** words) {
     const Matrix car = place(1, {7, 8, 9});
     full.cast.Add(other_one, 0, &car);
     Take reread;
-    CHECK(full.Save(file, problem) && reread.Load(file, problem) && reread.peopled && reread.place == "Z_Houses" && reread.cast.size() == 2 && reread.cast.actor(0) == walker && reread.frames() == 100);
+    CHECK(full.Save(file, problem) && reread.Load(file, problem) && reread.peopled && reread.place == "Z_Houses" && reread.skater == 0xD32209F9 && reread.cast.size() == 2 && reread.cast.actor(0) == walker && reread.frames() == 100);
     std::vector<Matrix> got;
     CHECK(!reread.cast.At(one, 0.1, got) && !reread.cast.At(one, 205, got) && reread.cast.At(one, 211, got) && reread.cast.At(other_one, 50, got) && got.size() == 1 && got[0].m[9] == 7.f);
     for (const float t : {0.f, 0.71f, 1.013f, 2.f, 90.f}) {

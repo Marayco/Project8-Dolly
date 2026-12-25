@@ -4,6 +4,7 @@
 #include <cctype>
 #include <initializer_list>
 
+#include "core/roster.h"
 #include "plugin/guest.h"
 
 namespace dolly::level {
@@ -11,7 +12,7 @@ namespace {
 // ---- the title's own functions
 constexpr std::uint32_t kSession = 0x82731994, kGameMode = 0x827315D4, kZoneMaps = 0x82734380, kScripts = 0x82742C2C, kStartedAs = 0x82731CB8;
 constexpr std::uint32_t kInFrontend = 0x821C6840, kChangePending = 0x822B4B68, kSkatersReady = 0x822A36D0, kDelayedBySystem = 0x822B16D0, kInNetGame = 0x822A2B28,
-                        kInMultiplayer = 0x822A3320, kElementExists = 0x82391948, kGlobalInteger = 0x82216E58, kCareerFlag = 0x822CD808;
+                        kInMultiplayer = 0x822A3320, kProfile = 0x8217C1D0, kProfileName = 0x821A2420, kElementExists = 0x82391948, kGlobalInteger = 0x82216E58, kCareerFlag = 0x822CD808;
 constexpr std::uint32_t kAllocate = 0x82091068, kConstruct = 0x82211B90, kAddChecksum = 0x82214A50, kAddInteger = 0x82214920, kEmpty = 0x82213B18, kFree = 0x82091118;
 constexpr std::uint32_t kScriptExists = 0x8220D7E0, kSpawnScript = 0x82210860, kKillScript = 0x822102C0;
 // ---- its names, as checksums
@@ -19,7 +20,8 @@ constexpr std::uint32_t kLoadMainMenu = 0x99CE4D72, kLoadHouses = 0x16A10A9A, kS
 constexpr std::uint32_t kChangingLevels = 0xE997DB9F, kDeviceChecked = 0x89680626;
 constexpr std::uint32_t kMenuWheel = 0x105A3241;
 constexpr std::uint32_t kAttractTimer = 0x71AC14A6, kDestroyMenu = 0xCA5D3848, kFirstInput = 0x848B6AD1, kSetFreeSkate = 0xC6B0BD09, kLoadSkater = 0x960CADFC, kResetMode = 0xB25EC85B,
-                        kChangeLevel = 0xAB391C55;
+                        kChangeLevel = 0xAB391C55, kPutOnBoard = 0x0724F527;
+constexpr std::uint32_t kNameOfSkater = 0xA1DC81F9;
 
 std::uint32_t At(std::uint32_t address) {
   std::uint32_t v = 0;
@@ -127,10 +129,15 @@ struct {
   Stop at = kNowhere;
   bool started = false;
   std::uint32_t load = 0;
+  int who = 0;
   std::string name;
   float waited = 0, whole = 0, there = 0;
   int idle = 0;  // drawn frames since the script was gone
 } g_way;
+
+int g_swap = 0;   // drawn frames left to wait for the script that puts somebody else on the board
+int g_next = -1;  // who was chosen. The game is busy for a few seconds after each change
+float g_next_for = 0;  // seconds he has been waiting
 
 void Next(Stop stop) { g_way.at = stop, g_way.started = false, g_way.waited = 0, g_way.idle = 0; }
 }  // namespace
@@ -148,7 +155,33 @@ std::string Here() {
 
 bool Going() { return g_way.at != kNowhere; }
 
-bool Go(PPCContext& ctx, const std::string& place, std::string& problem, bool only_ask) {
+int Who(PPCContext& ctx) {
+  if (!At(kSession) || !At(0x827319DC)) return -1;
+  const std::uint32_t profile = guest::Call(ctx, kProfile, {At(kSession), 0}).r3;
+  return profile ? SkaterByKey(guest::Call(ctx, kProfileName, {profile}).r3) : -1;
+}
+
+bool FreeSkate() { return At(At(kGameMode) + 0xC) == kSingleSession; }
+
+bool Unlocked(PPCContext& ctx, int who) {
+  if (who < 0 || who >= kSkaterCount) return false;
+  if (!kSkaters[who].lock) return true;
+  const std::uint32_t career = At(At(At(kSession) + 0x20) + 4);
+  return career && (guest::Call(ctx, kCareerFlag, {career, static_cast<std::uint32_t>(kSkaters[who].lock)}).r3 & 0xFF) != 0;
+}
+
+bool Swap(PPCContext& ctx, int who, std::string& problem) {
+  if (Going()) return problem = "The game is busy. Try again in a moment.", false;
+  if (InMenu(ctx) || !Is(ctx, kSkatersReady)) return problem = "There is no skater to change yet.", false;
+  if (!FreeSkate()) return problem = "The career is for your own skater. In Free Skate it can be anybody.", false;
+  if (!Unlocked(ctx, who)) return problem = "This skater is not unlocked yet.", false;
+  g_next = who, g_next_for = 0;
+  return true;
+}
+bool Changing() { return g_swap > 0 || g_next >= 0; }
+bool Swapping(bool& last) { return last = g_swap == 1, g_swap > 0; }
+
+bool Go(PPCContext& ctx, const std::string& place, int who, std::string& problem, bool only_ask) {
   if (Going()) return problem = "Dolly is on its way already.", false;
   const std::string name = place.empty() ? "z_houses" : Plain(place);
   const Part* part = std::find_if(std::begin(kParts), std::end(kParts), [&](const Part& p) { return name == p.name; });
@@ -159,11 +192,28 @@ bool Go(PPCContext& ctx, const std::string& place, std::string& problem, bool on
   g_way = {};
   g_way.load = part->load;
   g_way.name = part->name;
+  g_way.who = Unlocked(ctx, who) ? who : 0;
   Next(kCloseMenu);
   return true;
 }
 
+namespace {
+void NextSkater(PPCContext& ctx, float seconds, std::string& problem) {
+  if (InMenu(ctx) || !FreeSkate() || Who(ctx) == g_next) return void(g_next = -1);
+  if (const std::string busy = Busy(ctx); !busy.empty()) {
+    if ((g_next_for += std::min(seconds, 0.25f)) > 15) problem = busy, g_next = -1;
+    return;
+  }
+  Values v(ctx);
+  if (Spawn(ctx, kPutOnBoard, &v.Name(kNameOfSkater, kSkaters[g_next].key))) g_swap = 4;
+  else problem = "The game would not change the skater.";
+  g_next = -1;
+}
+}  // namespace
+
 Trip Step(PPCContext& ctx, float seconds, std::string& problem) {
+  if (g_swap) g_swap = Running(kPutOnBoard) ? 4 : g_swap - 1;
+  else if (g_next >= 0) NextSkater(ctx, seconds, problem);
   if (!Going()) return Trip::None;
   // A frame that took long was the game loading, not waiting.
   g_way.waited += std::min(seconds, 0.25f);
@@ -202,7 +252,7 @@ Trip Step(PPCContext& ctx, float seconds, std::string& problem) {
     case kSkater:
       if (over(kLoadSkater, [&] {
             Values v(ctx);
-            return Spawn(ctx, kLoadSkater, &v.Name(0xA1DC81F9, 0x4B49B79F).Flag(0x2A7BD769));
+            return Spawn(ctx, kLoadSkater, &v.Name(kNameOfSkater, kSkaters[g_way.who].key).Flag(0x2A7BD769));
           }) && !Global(ctx, kChangingLevels))
         Next(kReset);
       break;

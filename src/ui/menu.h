@@ -1,5 +1,6 @@
 #pragma once
 // Dolly's menu, drawn over the game in the game's own style. It changes things only through Dolly's own commands, the same ones the launcher sends.
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -12,6 +13,10 @@ struct Stage {
   bool lobby = false;   // the game is in its own main menu: there is nobody to film, only files to look after
   bool clean = false;   // nothing but news belongs on the picture
   bool frozen = false, hud = true;
+  // Places in kSkaters. In the main menu: who the takes are opened with, or -1 for whoever skated them. In a level: who is there.
+  int skater = -1;
+  std::uint64_t locked = 0;  // a bit for each who is not unlocked yet
+  bool swap = false;         // the game lets somebody else on the board here
   float speed = 1;      // of the game
   float fly_speed = 6;  // of the camera, metres a second
   std::function<std::string(const std::string&)> run;

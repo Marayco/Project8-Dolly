@@ -86,6 +86,7 @@ bool Find(PPCContext& ctx, std::string& problem) {
 
 bool Alive() { return g_bodies[0].Alive() && g_bodies[1].Alive(); }
 std::vector<std::uint32_t> Objects() { return Alive() ? std::vector{g_bodies[0].object, g_bodies[1].object} : std::vector<std::uint32_t>{}; }
+bool Falling() { return Alive() && g_bodies[1].Hidden() && !world::Hides(g_bodies[1].object); }
 std::uint32_t Skeleton() { return g_print; }
 std::size_t Board() { return g_bodies[0].bones + 1; }
 

@@ -14,7 +14,7 @@ struct Header {
   std::uint32_t version, skeleton, parts, frames;
 };
 constexpr char kMagic[8] = {'P', '8', 'D', 'O', 'L', 'L', 'Y', 'T'};
-constexpr std::size_t kPlace = 32;  // bytes in the file
+constexpr std::size_t kPlace = 32, kWho = 4;  // bytes in the file
 constexpr std::uint32_t kMaxParts = 512, kMaxFrames = 60 * 60 * 30;
 static_assert(sizeof(Basis) == 36 && sizeof(Vec3) == 12 && sizeof(Matrix) == 48);
 }  // namespace
@@ -26,6 +26,7 @@ void Take::Clear() {
   parts_ = 0;
   cast.Clear();
   place.clear();
+  skater = 0;
   peopled = false;
 }
 
@@ -98,12 +99,12 @@ bool Take::Save(const std::filesystem::path& file, std::string& problem) const {
   part += L".part";
   {
     std::ofstream out(part, std::ios::binary | std::ios::trunc);
-    Header h{{}, peopled ? 4u : 2u, skeleton, static_cast<std::uint32_t>(parts_), static_cast<std::uint32_t>(times_.size())};
+    Header h{{}, peopled ? 5u : 2u, skeleton, static_cast<std::uint32_t>(parts_), static_cast<std::uint32_t>(times_.size())};
     std::memcpy(h.magic, kMagic, 8);
     out.write(reinterpret_cast<const char*>(&h), sizeof h);
     out.write(reinterpret_cast<const char*>(times_.data()), static_cast<std::streamsize>(times_.size() * sizeof(double)));
     out.write(reinterpret_cast<const char*>(data_.data()), static_cast<std::streamsize>(data_.size() * sizeof(float)));
-    if (std::string others = place.substr(0, kPlace); peopled) others.resize(kPlace), others.append(marks_.begin(), marks_.end()), cast.Save(others), out.write(others.data(), static_cast<std::streamsize>(others.size()));
+    if (std::string others = place.substr(0, kPlace); peopled) others.resize(kPlace), others.append(reinterpret_cast<const char*>(&skater), kWho), others.append(marks_.begin(), marks_.end()), cast.Save(others), out.write(others.data(), static_cast<std::streamsize>(others.size()));
     out.flush();
     if (!out) {
       problem = "The take could not be written.";
@@ -125,7 +126,7 @@ std::string PlaceFrom(const char* bytes) {
   const std::string place(bytes, strnlen(bytes, kPlace));
   return std::all_of(place.begin(), place.end(), [](char c) { return c >= 32 && c < 127; }) ? place : std::string{};
 }
-bool Ours(const Header& h) { return !std::memcmp(h.magic, kMagic, 8) && h.version >= 2 && h.version <= 4 && h.parts && h.parts <= kMaxParts && h.frames && h.frames <= kMaxFrames; }
+bool Ours(const Header& h) { return !std::memcmp(h.magic, kMagic, 8) && h.version >= 2 && h.version <= 5 && h.parts && h.parts <= kMaxParts && h.frames && h.frames <= kMaxFrames; }
 }  // namespace
 
 bool Take::Peek(const std::filesystem::path& file, Label& out) {
@@ -137,11 +138,12 @@ bool Take::Peek(const std::filesystem::path& file, Label& out) {
   Label next;
   in.seekg(static_cast<std::streamoff>(sizeof h + (h.frames - 1) * sizeof(double)));
   if (!in.read(reinterpret_cast<char*>(&next.seconds), sizeof(double)) || !std::isfinite(next.seconds)) return false;
-  if (h.version == 4) {
+  if (h.version >= 4) {
     char place[kPlace];
     in.seekg(static_cast<std::streamoff>(h.frames * shape.stride() * sizeof(float)), std::ios::cur);
     if (!in.read(place, kPlace)) return false;
     next.place = PlaceFrom(place);
+    if (h.version >= 5 && !in.read(reinterpret_cast<char*>(&next.skater), kWho)) return false;
   }
   out = std::move(next);
   return true;
@@ -161,7 +163,7 @@ bool Take::Load(const std::filesystem::path& file, std::string& problem) {
   next.skeleton = h.skeleton;
   next.parts_ = h.parts;
   problem = "The take is damaged: its size does not match.";
-  const std::size_t before = h.version == 4 ? kPlace : 0;  // 3 did not know the place yet
+  const std::size_t before = h.version >= 5 ? kPlace + kWho : h.version == 4 ? kPlace : 0;  // 3 did not know the place yet, nor 4 the skater
   const std::uint64_t own = sizeof h + h.frames * (sizeof(double) + next.stride() * sizeof(float));
   if (h.version == 2 ? size != own : size < own) return false;
   next.times_.resize(h.frames);
@@ -176,6 +178,7 @@ bool Take::Load(const std::filesystem::path& file, std::string& problem) {
     if (!in || others.size() < before + h.frames || !next.cast.Load(others.data() + before + h.frames, others.size() - before - h.frames)) return false;
     std::copy_n(others.begin() + before, h.frames, next.marks_.begin());
     if (before) next.place = PlaceFrom(others.data());
+    if (h.version >= 5) std::memcpy(&next.skater, others.data() + kPlace, kWho);
     next.peopled = true;
   }
   if (!in || next.times_[0] != 0) return false;

@@ -33,6 +33,8 @@ int Choice(const char* label, const char* const* names, int count, int chosen); 
 bool Switch(const char* label, bool on, const char* yes, const char* no, const char* key = nullptr);
 bool Action(const char* label, ImU32 colour = kInk);
 int Stepper(const char* label, const char* const* names, int count, int chosen);  // the new choice, or -1
+// Many names, two in a row. The one that was clicked, or -1.
+int Names(const char* id, const char* const* names, int count, int chosen);
 // Room for something typed at the right of a row.
 void Field(const Row& r, float from, float to);
 void EndField(const Row& r, float from, float to, ImVec2 back);

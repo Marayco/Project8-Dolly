@@ -166,6 +166,9 @@ int main(int argc, char** argv) {
   stage.flying = has("fly");
   stage.frozen = has("frozen");
   stage.lobby = has("lobby");
+  stage.swap = !has("career");
+  stage.skater = has("hawk") ? 2 : stage.lobby ? -1 : 0;
+  stage.locked = 0xFFFC0000 & ~(1ull << 23);
   stage.run = [](const std::string&) { return std::string("ok"); };
   if (has("focus")) g_look.focus = true, g_look.on_skater = false, g_look.distance = 3.2f, g_look.aperture = 2, g_look.exposure = 0.4f, g_look.contrast = 0.2f, g_look.lut = "low chase", g_look.bars = 2.39f;
   if (has("exporting")) dolly::exporter::g_now = {true, 214, 630, 48.4, "", ""};

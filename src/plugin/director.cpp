@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "core/path.h"
+#include "core/roster.h"
 #include "core/take.h"
 #include "plugin/crowd.h"
 #include "plugin/guest.h"
@@ -45,6 +46,7 @@ bool StartRecording(PPCContext& ctx, std::string& problem) {
   g_take.skeleton = skater::Skeleton();
   g_take.board = skater::Board();
   g_take.place = level::Here();
+  if (const int who = level::Who(ctx); who >= 0) g_take.skater = kSkaters[who].key;
   g_clock = 0;
   g_recording = true;
   crowd::StartRecording();
@@ -439,6 +441,16 @@ bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
 
 
 bool WantsPad() { return g_playing; }
+
+bool Again(PPCContext& ctx, bool sure) {
+  if (!g_playing || (!sure && skater::Alive())) return true;
+  PutBack(ctx);
+  std::string problem;
+  if (skater::Find(ctx, problem) && skater::Skeleton() == g_take.skeleton) return true;
+  g_playing = false;
+  g_note = "This skater is built differently, so the take cannot play here.";
+  return false;
+}
 
 void Stop() {
   if (!g_recording && !g_playing) return;

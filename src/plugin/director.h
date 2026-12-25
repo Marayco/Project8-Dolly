@@ -36,6 +36,9 @@ bool SkaterAt(PPCContext& ctx, Vec3& out);
 // How far away the path wants the picture sharp, when the path is what is shown and some of its keys say so. The others use the usual.
 bool PathFocus(float usual, float& out);
 
+// The skater may have another body now: carries on with that one. sure: looks even when nothing seems to have changed. False when the
+// take does not fit him.
+bool Again(PPCContext& ctx, bool sure);
 void Stop();  // without a word: the level was left on purpose
 // Asks for files somebody sent, and copies them to where Dolly keeps its own. Takes as long as the person does, so not on the title's
 // thread. Says what happened; nothing when they thought better of it.

@@ -18,6 +18,7 @@
 
 #include "core/build_check.h"
 #include "core/history.h"
+#include "core/roster.h"
 #include "kinhook/kinhook.hpp"
 #include "plugin/camera.h"
 #include "plugin/director.h"
@@ -30,6 +31,7 @@
 #include "plugin/overlay.h"
 #include "plugin/pipe.h"
 #include "plugin/quality.h"
+#include "plugin/skater.h"
 #include "plugin/window.h"
 #include "ui/art.h"
 #include "ui/keys.h"
@@ -120,6 +122,11 @@ bool g_hide_hud = false, g_frozen = false;
 float g_speed = 1, g_fly_speed = 6;
 bool g_menu = false;
 bool g_lobby = false;    // the game is in its own main menu
+int g_with = -1;          // who takes are opened with from there; -1 for whoever skated them
+struct Roster {           // looked up now and then, while the menu is up
+  int who = -1, wait = 0;
+  std::uint64_t locked = 0;
+} g_roster;
 std::atomic<bool> g_adding{false};  // the window that asks for files is open, on a thread of its own
 bool g_flying = false;   // with the menu up, the mouse turns the camera instead of moving the pointer
 bool g_clean = false;    // nothing is drawn on the picture
@@ -161,6 +168,7 @@ void SetFree(PPCContext& ctx, bool on) {
 std::string Execute(PPCContext& ctx, const std::string& line);
 void Lobby(PPCContext& ctx);
 void Travel(PPCContext& ctx, float seconds);
+void Everybody(PPCContext& ctx);
 void Hide() {
   g_menu = g_flying = g_turning = false;
   ui::Closed();
@@ -232,6 +240,9 @@ ui::Stage StageNow(PPCContext& ctx) {
   s.looking = g_turning;
   s.clean = g_clean;
   s.lobby = g_lobby;
+  s.skater = g_lobby ? g_with : g_roster.who;
+  s.locked = g_roster.locked;
+  s.swap = !g_lobby && level::FreeSkate();
   s.speed = g_speed;
   s.fly_speed = g_fly_speed;
   s.run = [&ctx](const std::string& line) { return Execute(ctx, line); };
@@ -371,6 +382,7 @@ void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
   director::PutBack(ctx);  // in case the title drew twice without moving on
   RunJobs(ctx);
   Lobby(ctx);
+  Everybody(ctx);
   const window::Input in = window::Take();
   const bool signs = ui::HasSigns() || exporter::Now().running;
   const overlay::Focus focus = overlay::Frame(in, seconds, g_menu || signs, [&](float scale) { ui::Draw(StageNow(ctx), scale); });
@@ -492,21 +504,63 @@ void Lobby(PPCContext& ctx) {
   SetFree(ctx, false);
 }
 
+void Everybody(PPCContext& ctx) {
+  if (!g_menu || --g_roster.wait > 0) return;
+  g_roster.wait = 20;
+  g_roster.who = g_lobby ? -1 : level::Who(ctx);
+  g_roster.locked = 0;
+  for (int i = 0; i < dolly::kSkaterCount; ++i)
+    if (!level::Unlocked(ctx, i)) g_roster.locked |= 1ull << i;
+}
+
+std::filesystem::path WithFile() {
+  const std::filesystem::path folder = director::Folder();
+  return folder.empty() ? folder : folder / "skater.txt";
+}
+std::string SetSkater(PPCContext& ctx, const std::string& id) {
+  const int who = dolly::SkaterById(id);
+  if (who < 0 && id != "any") return "error: There is no such skater.";
+  if (g_lobby) {
+    if (who >= 0 && !level::Unlocked(ctx, who)) return "error: This skater is not unlocked yet.";
+    g_with = who;
+    const auto file = WithFile();
+    std::error_code ignored;
+    if (!file.empty()) std::filesystem::create_directories(file.parent_path(), ignored), director::WriteFile(file, id);
+    return Describe(ctx);
+  }
+  if (who < 0) return "error: Say who.";
+  if (director::Get().recording) return "error: Stop recording first.";
+  if (Showing()) return "error: Stop the film first.";
+  std::string problem;
+  // With nothing playing, whoever was there before may be long gone.
+  if (!director::Get().playing && !dolly::skater::Find(ctx, problem)) return "error: " + problem;
+  if (dolly::skater::Falling()) return "error: The skater is off the board. Close Dolly, get back on it, then try again.";
+  if (!level::Swap(ctx, who, problem)) return "error: " + problem;
+  g_roster.who = who, g_roster.wait = 240;
+  return Describe(ctx);
+}
+
 std::string Go(PPCContext& ctx, const std::string& take) {
   std::string reply, problem;
-  const std::string place = director::About(take).place;
+  const dolly::Take::Label about = director::About(take);
+  const std::string& place = about.place;
+  const int asked = g_with >= 0 ? g_with : dolly::SkaterByKey(about.skater), who = level::Unlocked(ctx, asked) ? asked : 0;
   // The take on screen stays when there is no way to go.
-  if (!level::Go(ctx, place, problem, true)) return "error: " + problem;
+  if (!level::Go(ctx, place, who, problem, true)) return "error: " + problem;
   if (director::Get().playing) director::Command(ctx, "play 0", reply);
   if (!director::Command(ctx, "take load " + take, reply) || reply.rfind("error: ", 0) == 0) return reply;
-  if (!level::Go(ctx, place, problem)) return "error: " + problem;
+  if (!level::Go(ctx, place, who, problem)) return "error: " + problem;
   Hide();
   SetFree(ctx, false);
-  return "note: " + (place.empty() ? std::string("This take does not say where it was recorded. Going to Suburbia, where Free Skate starts.") : "Going to " + director::Spoken(place) + ".");
+  return "note: " + (place.empty() ? std::string("This take does not say where it was recorded. Going to Suburbia, where Free Skate starts.")
+                                   : "Going to " + director::Spoken(place) + (who > 1 ? std::string(" as ") + dolly::kSkaters[who].name : "") + ".") +
+         (asked >= 0 && who != asked ? std::string(" ") + dolly::kSkaters[asked].name + " is not unlocked yet." : "");
 }
 
 void Travel(PPCContext& ctx, float seconds) {
   std::string problem;
+  // The one on the board is being changed under a take that may be on screen.
+  if (bool last = false; level::Swapping(last) && !director::Again(ctx, last)) ui::Say(director::Get().note);
   switch (level::Step(ctx, seconds, problem)) {
     case level::Trip::There:
       Lobby(ctx);
@@ -515,7 +569,8 @@ void Travel(PPCContext& ctx, float seconds) {
       if (ui::Run(StageNow(ctx), "play 1")) SetView(ctx, false);
       break;
     case level::Trip::Failed: ui::Say(problem); break;
-    default: break;
+    default:
+      if (!problem.empty()) ui::Say(problem), g_roster.wait = 0;
   }
 }
 
@@ -526,6 +581,7 @@ std::string Execute(PPCContext& ctx, const std::string& line) {
   in >> word;
   if (g_lobby && (word == "rec" || word == "play" || word == "cinematic" || word == "free" || word == "fly" || word == "freeze" || word == "hide" || word == "view" || line == "export start") && line != "play 0" && line != "free 0" && line != "rec 0")
     return "error: Open a take first. Dolly takes you to where it was recorded.";
+  if (level::Changing() && (line == "rec 1" || word == "cinematic" || line == "export start")) return "error: The skater is still being changed. Try again in a moment.";
   if (word == "go") {
     std::string take;
     std::getline(in >> std::ws, take);
@@ -550,6 +606,10 @@ std::string Execute(PPCContext& ctx, const std::string& line) {
     if (thread) CloseHandle(thread);
     else g_adding = false;
     return Describe(ctx);
+  }
+  if (word == "skater") {
+    in >> word;
+    return SetSkater(ctx, word);
   }
   if (word == "state") return Describe(ctx);
   if (word == "undo" || word == "redo") return StepBack(ctx, word == "undo");
@@ -904,6 +964,7 @@ DWORD WINAPI Main(void* self) {
   Log("menu: the game's letters %s", dolly::art::Letters() ? "read" : "not found, using Windows'");
   if (const auto folder = director::Folder(); !folder.empty()) ui::LoadKeys(folder / L"keys.txt");
   quality::Load();
+  if (std::string with; director::ReadFile(WithFile(), with)) g_with = dolly::SkaterById(with);
   std::string problem;
   bool drawing = false;
   for (int i = 0; i < 120 && !(drawing = window::Install() && overlay::Install(problem)); ++i) Sleep(500);

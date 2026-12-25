@@ -24,6 +24,7 @@ class Take {
   Cast cast;                   // everyone else; empty in takes from before Dolly recorded them
   bool peopled = false;        // whether it was recorded with everyone else at all
   std::string place;           // the game's own name for where it was recorded; empty when that is not known
+  std::uint32_t skater = 0;    // the game's own name for who skated it, as a checksum; 0 when that is not known
   void Clear();
   bool Add(double time, const Pose& pose);  // false when time did not move on or the parts changed
   // Takes from before that was recorded leave the board hanging where he fell. It is the only time it does not move with him.
@@ -40,6 +41,7 @@ class Take {
   struct Label {
     double seconds = 0;
     std::string place;
+    std::uint32_t skater = 0;
   };
   static bool Peek(const std::filesystem::path& file, Label& out);  // reads only what a list of takes shows
 

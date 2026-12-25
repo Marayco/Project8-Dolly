@@ -128,6 +128,29 @@ int Stepper(const char* label, const char* const* names, int count, int chosen) 
   return r.pressed ? (chosen + (back ? count - 1 : 1)) % count : -1;
 }
 
+int Names(const char* id, const char* const* names, int count, int chosen) {
+  int picked = -1;
+  ImGui::PushID(id);
+  for (int i = 0; i < count; i += 2) {
+    const Row r = Strip("names", false, false);
+    const float middle = (r.a.x + r.b.x) / 2;
+    for (int k = i; k < std::min(i + 2, count); ++k) {
+      const float a = k == i ? r.a.x : middle, b = k == i ? middle : r.b.x, room = b - a - (kInset + 8) * g;
+      const ImVec2 keep = ImGui::GetCursorScreenPos();
+      ImGui::SetCursorScreenPos({a, r.a.y});
+      if (ImGui::InvisibleButton(names[k], {b - a, r.b.y - r.a.y})) picked = k;
+      const bool over = ImGui::IsItemHovered(), lit = k == chosen;
+      ImGui::SetCursorScreenPos(keep);
+      ImGui::Dummy({});
+      const float size = kText * g * std::min(1.f, room / std::max(Width(kText * g, names[k]), 1.f));
+      if (lit) PaintLong(r.list, art::kSwatch, {a + 4 * g, r.a.y + 2 * g}, {b - 4 * g, r.b.y - 2 * g}, kRed);
+      Write(r.list, a + kInset * g, r.middle, size, lit ? kLight : over ? kRed : kInk, names[k]);
+    }
+  }
+  ImGui::PopID();
+  return picked;
+}
+
 void Field(const Row& r, float from, float to) {
   const float size = kText * g;
   ImGui::PushFont(nullptr, kText);
