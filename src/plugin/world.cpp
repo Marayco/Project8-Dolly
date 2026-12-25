@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/math.h"
+#include "plugin/crowd.h"
 #include "plugin/director.h"
 #include "plugin/guest.h"
 #include "plugin/skater.h"
@@ -16,8 +17,7 @@ constexpr std::uint32_t kLights = 0x82778F20;       // a list of {light, name}, 
 constexpr std::uint32_t kLightsChanged = 0x82778E9C, kDrawCount = 0x827FB100;
 constexpr std::uint32_t kShadowDirection = 0x82778EF0;
 constexpr std::uint32_t kLightData = 0x30, kColour = 0x00, kDirection = 0x20, kKind = 0x58, kSun = 1;  // the other kinds light from everywhere
-constexpr std::uint32_t kObjects = 0x82750260, kOfKind = 0x82223668, kHide = 0x8221E5D8;
-constexpr std::uint32_t kPeople = 0xD9746362, kVehicles = 0xE47F1B79;  // kinds of part
+constexpr std::uint32_t kHide = 0x8221E5D8;
 
 // A few numbers in the game that Dolly changes. When the game writes its own there, those are what to go back to.
 struct Place {
@@ -85,26 +85,16 @@ void Lights(const World& w) {
   if (!ours) g_places.clear();
 }
 
-// Every object that has a part of this kind.
-std::vector<std::uint32_t> With(PPCContext& ctx, std::uint32_t kind) {
-  std::vector<std::uint32_t> out;
-  std::uint32_t manager = 0, object = 0;
-  if (!guest::ReadU32(kObjects, manager) || !manager) return out;
-  for (std::uint32_t part = guest::Call(ctx, kOfKind, {manager, kind}).r3, i = 0; part && i < 4096; ++i) {
-    if (!guest::ReadU32(part + 0xC, object) || !guest::ReadU32(part + 0x14, part)) break;
-    out.push_back(object);
-  }
-  return out;
-}
-
 // Hides some of what is here, and later shows only those Dolly hid.
 struct Crowd {
   std::vector<std::uint32_t> hidden;
+  bool patient = false;  // finding nobody means that they cannot be found just now
 };
 template <class Here>
-void Hide(PPCContext& ctx, Crowd& crowd, bool hide, const Here& find) {
+void Hide(PPCContext& ctx, Crowd& crowd, bool hide, bool leave, const Here& find) {
   if (!hide && crowd.hidden.empty()) return;
   const std::vector<std::uint32_t> here = find();
+  if (here.empty() && crowd.patient) return;
   for (const std::uint32_t object : here) {
     std::uint32_t flags = 0;
     if (!guest::ReadU32(object + 0x134, flags)) continue;
@@ -112,21 +102,28 @@ void Hide(PPCContext& ctx, Crowd& crowd, bool hide, const Here& find) {
     if (hide && !(flags & 4)) {
       guest::Call(ctx, kHide, {object, 1});
       if (known == crowd.hidden.end()) crowd.hidden.push_back(object);
-    } else if (!hide && known != crowd.hidden.end() && (flags & 4)) {
+    } else if (!hide && !leave && known != crowd.hidden.end() && (flags & 4)) {
       guest::Call(ctx, kHide, {object, 0});
     }
   }
   if (!hide) crowd.hidden.clear();
   else std::erase_if(crowd.hidden, [&](std::uint32_t o) { return std::find(here.begin(), here.end(), o) == here.end(); });
 }
+Crowd g_people, g_cars, g_skater{{}, true};
 }  // namespace
 
+bool Hides(std::uint32_t object) {
+  for (const Crowd* c : {&g_people, &g_cars, &g_skater})
+    if (std::find(c->hidden.begin(), c->hidden.end(), object) != c->hidden.end()) return true;
+  return false;
+}
+
 void Frame(PPCContext& ctx, const World& w) {
-  static Crowd people, cars, skater;
   Lights(w);
-  Hide(ctx, people, w.no_people != 0, [&] { return With(ctx, kPeople); });
-  Hide(ctx, cars, w.no_cars != 0, [&] { return With(ctx, kVehicles); });
-  Hide(ctx, skater, w.no_skater != 0, [&] {
+  const bool playing = crowd::Playing();
+  Hide(ctx, g_people, w.no_people != 0, playing, [&] { return crowd::People(ctx); });
+  Hide(ctx, g_cars, w.no_cars != 0, playing, [&] { return crowd::Cars(ctx); });
+  Hide(ctx, g_skater, w.no_skater != 0, false, [&] {
     Vec3 ignored;
     director::SkaterAt(ctx, ignored);  // finds the skater again after a change of level
     return skater::Objects();

@@ -13,6 +13,7 @@ struct Header {
   std::uint32_t version, skeleton, parts, frames;
 };
 constexpr char kMagic[8] = {'P', '8', 'D', 'O', 'L', 'L', 'Y', 'T'};
+constexpr std::size_t kPlace = 32;  // bytes in the file
 constexpr std::uint32_t kMaxParts = 512, kMaxFrames = 60 * 60 * 30;
 static_assert(sizeof(Basis) == 36 && sizeof(Vec3) == 12 && sizeof(Matrix) == 48);
 }  // namespace
@@ -20,7 +21,11 @@ static_assert(sizeof(Basis) == 36 && sizeof(Vec3) == 12 && sizeof(Matrix) == 48)
 void Take::Clear() {
   times_.clear();
   data_.clear();
+  marks_.clear();
   parts_ = 0;
+  cast.Clear();
+  place.clear();
+  peopled = false;
 }
 
 bool Take::Add(double time, const Pose& p) {
@@ -32,6 +37,7 @@ bool Take::Add(double time, const Pose& p) {
     return false;
   }
   times_.push_back(time);
+  marks_.push_back(p.board_hidden);
   const std::size_t at = data_.size();
   data_.resize(at + stride());
   float* f = &data_[at];
@@ -42,26 +48,43 @@ bool Take::Add(double time, const Pose& p) {
   return true;
 }
 
+void Take::GuessBoard() {
+  if (peopled || !board || board >= parts_) return;
+  const auto spot = [&](std::size_t frame, std::size_t part) {
+    const float* m = &data_[frame * stride() + 13 + part * 12 + 9];
+    return Vec3{m[0], m[1], m[2]};
+  };
+  for (std::size_t i = 1; i < frames(); ++i) {
+    const Vec3 moved = spot(i, board) - spot(i - 1, board);
+    marks_[i] = Dot(moved, moved) == 0 && Length(spot(i, board) - spot(i, 0)) > 0.03f;
+  }
+}
+
 bool Take::At(double time, Pose& out) const {
   if (times_.empty()) return false;
   const auto after = std::upper_bound(times_.begin(), times_.end(), time);
   const std::size_t j = std::min<std::size_t>(after - times_.begin(), times_.size() - 1), i = j && after != times_.begin() ? (after == times_.end() ? j : j - 1) : 0;
   const float t = i == j ? 0.f : static_cast<float>((time - times_[i]) / (times_[j] - times_[i]));
   const float *a = &data_[i * stride()], *b = &data_[j * stride()];
+  const float seconds = static_cast<float>(times_[j] - times_[i]);
   out.parts.resize(parts_);
-  // Neighbouring frames are a sixtieth of a second apart, so blending the axes directly stays within a percent of a rigid turn.
-  const auto blend = [&](float* to, std::size_t from, std::size_t n) {
-    if (t <= 0) std::memcpy(to, a + from, n * sizeof(float));
-    else
-      for (std::size_t k = 0; k < n; ++k) to[k] = a[from + k] + (b[from + k] - a[from + k]) * t;
-  };
-  blend(&out.eye.x, 0, 3);
-  blend(&out.fov, 12, 1);
-  blend(out.parts[0].m, 13, parts_ * 12);
-  Basis from, to;
-  std::memcpy(&from, a + 3, 36);
-  std::memcpy(&to, b + 3, 36);
-  out.view = t <= 0 ? from : ToBasis(Slerp(ToQuat(from), ToQuat(to), t));
+  const auto *from = reinterpret_cast<const Matrix*>(a + 13), *to = reinterpret_cast<const Matrix*>(b + 13);
+  const std::size_t split = board && board < parts_ ? board : parts_;
+  BlendBody(from, to, split, t, seconds, out.parts.data());
+  BlendBody(from + split, to + split, parts_ - split, t, seconds, out.parts.data() + split);
+  out.board_hidden = marks_[t < 0.5f ? i : j] != 0;
+  Vec3 eye, next;
+  Basis view, turned;
+  std::memcpy(&eye, a, 12), std::memcpy(&next, b, 12);
+  std::memcpy(&view, a + 3, 36), std::memcpy(&turned, b + 3, 36);
+  if (Jumped(eye, next, seconds)) {  // the game's camera cut to another place
+    const bool later = t >= 0.5f;
+    out.eye = later ? next : eye, out.view = later ? turned : view, out.fov = (later ? b : a)[12];
+  } else {
+    out.eye = eye + (next - eye) * t;
+    out.fov = a[12] + (b[12] - a[12]) * t;
+    out.view = t <= 0 ? view : ToBasis(Slerp(ToQuat(view), ToQuat(turned), t));
+  }
   return true;
 }
 
@@ -74,11 +97,12 @@ bool Take::Save(const std::filesystem::path& file, std::string& problem) const {
   part += L".part";
   {
     std::ofstream out(part, std::ios::binary | std::ios::trunc);
-    Header h{{}, 2, skeleton, static_cast<std::uint32_t>(parts_), static_cast<std::uint32_t>(times_.size())};
+    Header h{{}, peopled ? 4u : 2u, skeleton, static_cast<std::uint32_t>(parts_), static_cast<std::uint32_t>(times_.size())};
     std::memcpy(h.magic, kMagic, 8);
     out.write(reinterpret_cast<const char*>(&h), sizeof h);
     out.write(reinterpret_cast<const char*>(times_.data()), static_cast<std::streamsize>(times_.size() * sizeof(double)));
     out.write(reinterpret_cast<const char*>(data_.data()), static_cast<std::streamsize>(data_.size() * sizeof(float)));
+    if (std::string others = place.substr(0, kPlace); peopled) others.resize(kPlace), others.append(marks_.begin(), marks_.end()), cast.Save(others), out.write(others.data(), static_cast<std::streamsize>(others.size()));
     out.flush();
     if (!out) {
       problem = "The take could not be written.";
@@ -103,17 +127,30 @@ bool Take::Load(const std::filesystem::path& file, std::string& problem) {
   Header h{};
   in.read(reinterpret_cast<char*>(&h), sizeof h);
   problem = "This is not a Dolly take, or it is from another version of Dolly.";
-  if (!in || std::memcmp(h.magic, kMagic, 8) || h.version != 2 || !h.parts || h.parts > kMaxParts || !h.frames || h.frames > kMaxFrames) return false;
+  if (!in || std::memcmp(h.magic, kMagic, 8) || h.version < 2 || h.version > 4 || !h.parts || h.parts > kMaxParts || !h.frames || h.frames > kMaxFrames) return false;
   Take next;
   next.skeleton = h.skeleton;
   next.parts_ = h.parts;
   problem = "The take is damaged: its size does not match.";
-  if (size != sizeof h + h.frames * (sizeof(double) + next.stride() * sizeof(float))) return false;
+  const std::size_t before = h.version == 4 ? kPlace : 0;  // 3 did not know the place yet
+  const std::uint64_t own = sizeof h + h.frames * (sizeof(double) + next.stride() * sizeof(float));
+  if (h.version == 2 ? size != own : size < own) return false;
   next.times_.resize(h.frames);
   next.data_.resize(h.frames * next.stride());
+  next.marks_.assign(h.frames, 0);
   in.read(reinterpret_cast<char*>(next.times_.data()), static_cast<std::streamsize>(h.frames * sizeof(double)));
   in.read(reinterpret_cast<char*>(next.data_.data()), static_cast<std::streamsize>(next.data_.size() * sizeof(float)));
   problem = "The take is damaged.";
+  if (h.version > 2) {
+    std::string others(static_cast<std::size_t>(size - own), 0);
+    in.read(others.data(), static_cast<std::streamsize>(others.size()));
+    if (!in || others.size() < before + h.frames || !next.cast.Load(others.data() + before + h.frames, others.size() - before - h.frames)) return false;
+    std::copy_n(others.begin() + before, h.frames, next.marks_.begin());
+    next.place = others.substr(0, before);
+    next.place.resize(std::strlen(next.place.c_str()));  // the rest is zeros
+    if (!std::all_of(next.place.begin(), next.place.end(), [](char c) { return c >= 32 && c < 127; })) next.place.clear();
+    next.peopled = true;
+  }
   if (!in || next.times_[0] != 0) return false;
   for (std::size_t i = 1; i < next.times_.size(); ++i)
     if (!(next.times_[i] > next.times_[i - 1]) || !std::isfinite(next.times_[i])) return false;

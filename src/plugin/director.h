@@ -33,9 +33,14 @@ bool SkaterAt(PPCContext& ctx, Vec3& out);
 // How far away the path wants the picture sharp, when the path is what is shown and some of its keys say so. The others use the usual.
 bool PathFocus(float usual, float& out);
 
+// Stops when the level was left. A recording is kept, as however it ends. False when it did.
+bool Watch();
 // Around one drawn frame. game_seconds is how far the title's clock moved, real_seconds how far ours did.
 void BeforeDraw(PPCContext& ctx, const camera::Shot& title, float game_seconds, float real_seconds);
 void AfterDraw(PPCContext& ctx);
+// Gives the skater and everybody else their own bodies back. The port hands a drawn frame to threads of its own, which read the bones
+// where they lie, and are still at it when the title is done drawing. So this comes as late as it can: before the title moves anything.
+void PutBack(PPCContext& ctx);
 bool WantsPad();  // playback keeps the controller from the hidden live skater
-void Leave();
+void Leave(PPCContext& ctx);
 }  // namespace dolly::director

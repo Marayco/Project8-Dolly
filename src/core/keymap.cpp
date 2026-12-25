@@ -64,6 +64,7 @@ const std::vector<KeyBinding>& DefaultBindings() {
       Everywhere("record", "Record a take, or end it", {F(6)}, {}, true),
       Everywhere("cinematic", "Play the cinematic", {F(3)}, {}, true),
       Everywhere("stop", "Stop", {F(4)}, {}, true),
+      Everywhere("discard", "Discard what was just recorded", {8}, {}, true),
       Everywhere("pause", "Play or pause", {'N'}),
       Everywhere("freeze", "Freeze the game"),
       Everywhere("pointer", "Keep the mouse on the camera", {kTab}),

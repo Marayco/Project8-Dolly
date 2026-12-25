@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <vector>
@@ -137,7 +138,14 @@ std::uint64_t g_frames = 0;
 std::atomic<bool> g_drawing{false};
 #endif
 
-void ApplySpeed(PPCContext& ctx) { guest::Call(ctx, kSetSpeed, {}, g_frozen ? 0.0 : g_speed); }
+// How fast the world goes: with the take, so that water and smoke stop and slow down when it does.
+float WorldSpeed() {
+  if (g_frozen) return 0;
+  const director::Status d = director::Get();
+  return !d.playing || exporter::Now().running ? g_speed : d.paused ? 0 : g_speed * std::min(std::fabs(d.rate), 4.f);
+}
+float g_applied = 1;
+void ApplySpeed(PPCContext& ctx) { guest::Call(ctx, kSetSpeed, {}, g_applied = WorldSpeed()); }
 void SetFree(PPCContext& ctx, bool on) {
   camera::SetFree(on);
   if (!on && g_frozen) {
@@ -310,12 +318,49 @@ void Controls(PPCContext& ctx, const window::Input& in, const overlay::Focus& fo
   window::Set({g_menu, looking(), g_menu || g_clean || camera::Free() || director::Get().playing});
 }
 
+#ifdef DOLLY_DEV
+// "movers! <seconds> <file>": every object that has a model and changed since the frame before.
+std::FILE* g_movers = nullptr;
+float g_movers_left = 0;
+void Movers(PPCContext& ctx, float seconds) {
+  if (!g_movers) return;
+  struct Last { std::uint32_t flags, name; float at[3], shown[3]; std::uint64_t seen; };
+  static std::map<std::uint32_t, Last> last;
+  std::uint32_t manager = 0;
+  guest::ReadU32(0x82750260, manager);
+  std::fprintf(g_movers, "F %llu %.5f\n", g_frames, seconds);
+  for (std::uint32_t c = guest::Call(ctx, 0x82223668, {manager, 0x286A8D26}).r3, i = 0; c && i < 6000; ++i, guest::ReadU32(c + 0x14, c)) {
+    std::uint32_t object = 0, type = 0, skeleton = 0, bones = 0, drawn = 0;
+    Last now{};
+    if (!guest::ReadU32(c + 0xC, object)) break;
+    guest::ReadU32(object + 0x134, now.flags), guest::ReadU32(object + 0x28, now.name), guest::ReadFloats(object + 0x70, now.at, 3), guest::ReadFloats(c + 0x260 + 48, now.shown, 3);
+    now.seen = g_frames;
+    const auto [it, fresh] = last.try_emplace(object, now);
+    if (fresh || it->second.name != now.name) {
+      guest::ReadU32(object + 0x1C, type), guest::ReadU32(c + 0x210, drawn);
+      if (const std::uint32_t s = guest::Call(ctx, 0x8221DB50, {object, 0x222756D5}).r3) guest::ReadU32(s + 0x18, skeleton), guest::ReadU32(skeleton + 0x220, bones);
+      const bool person = guest::Call(ctx, 0x8221DB50, {object, 0xD9746362}).r3 != 0, car = guest::Call(ctx, 0x8221DB50, {object, 0xE47F1B79}).r3 != 0;
+      std::fprintf(g_movers, "N %08X type %08X name %08X bones %u model %08X person %d car %d\n", object, type, now.name, bones, drawn, person, car);
+    }
+    if (fresh || it->second.flags != now.flags || std::memcmp(it->second.at, now.at, 24))
+      std::fprintf(g_movers, "M %08X %X %.3f %.3f %.3f %.3f %.3f %.3f\n", object, now.flags, now.at[0], now.at[1], now.at[2], now.shown[0], now.shown[1], now.shown[2]);
+    it->second = now;
+  }
+  std::erase_if(last, [&](const auto& o) { return o.second.seen != g_frames && (std::fprintf(g_movers, "D %08X\n", o.first), true); });
+  if ((g_movers_left -= seconds) > 0) return;
+  std::fclose(g_movers);
+  g_movers = nullptr;
+  last.clear();
+}
+#endif
+
 void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
   LARGE_INTEGER now;
   QueryPerformanceCounter(&now);
   const float seconds = g_last_time.QuadPart ? static_cast<float>(now.QuadPart - g_last_time.QuadPart) / g_frequency.QuadPart : 0.f;
   g_last_time = now;
   ++g_frames;
+  director::PutBack(ctx);  // in case the title drew twice without moving on
   RunJobs(ctx);
   const window::Input in = window::Take();
   const bool signs = ui::HasSigns() || exporter::Now().running;
@@ -329,7 +374,12 @@ void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
   guest::ReadFloat(kFrameSeconds, game_seconds);
   const bool world = camera::Observe(title);
   exporter::Frame(ctx);
+#ifdef DOLLY_DEV
+  Movers(ctx, seconds);
+#endif
   if (world) director::BeforeDraw(ctx, title, game_seconds, seconds);
+  else director::Watch();
+  if (WorldSpeed() != g_applied) ApplySpeed(ctx);
   static double clock = 0;
   looks::Frame(ctx, director::Get().playing ? director::Get().clock : clock += seconds, world);
   int width = 0, height = 0;
@@ -347,7 +397,10 @@ void DrawFrame(PPCContext& ctx, std::uint8_t* base) {
 
 // The title has just set its clock, and nothing has moved yet.
 void RunTasks(PPCContext& ctx, std::uint8_t* base) {
-  if (float seconds = 0; static_cast<std::uint32_t>(ctx.lr) == kFirstTasks && exporter::Step(g_frozen ? 0 : g_speed, seconds)) guest::WriteFloat(kFrameSeconds, seconds);
+  if (static_cast<std::uint32_t>(ctx.lr) == kFirstTasks) {
+    director::PutBack(ctx);
+    if (float seconds = 0; exporter::Step(WorldSpeed(), seconds)) guest::WriteFloat(kFrameSeconds, seconds);
+  }
   g_clock_hook.Original<guest::Func>()(ctx, base);
 }
 
@@ -502,7 +555,7 @@ std::string Command(const std::string& line) {
     const std::string left = OnTitleThread([](PPCContext& ctx) {
       exporter::Leave();
       SetFree(ctx, false);
-      director::Leave();
+      director::Leave(ctx);
       looks::Leave(ctx);
       quality::Leave();
       input::KeepFromGame(false);
@@ -529,6 +582,17 @@ std::string Command(const std::string& line) {
     if (word == "turn!") window::Turn(a, b);
     if (word == "wheel!") window::Post(WM_MOUSEWHEEL, MAKEWPARAM(0, a * WHEEL_DELTA), at);
     return "ok";
+  }
+  if (word == "movers!") {
+    float seconds = 0;
+    std::string file;
+    in >> seconds >> std::ws;
+    std::getline(in, file);
+    return OnTitleThread([=](PPCContext&) {
+      if (g_movers || fopen_s(&g_movers, file.c_str(), "w")) return std::string("error: busy or no such place");
+      g_movers_left = seconds;
+      return std::string("ok");
+    });
   }
   if (word == "cover!") return window::Cover() ? "ok" : "error: no window";
   // "pad! <buttons, hex> <milliseconds> <left stick up>": as if on the controller.
@@ -737,6 +801,14 @@ DWORD WINAPI Main(void* self) {
     Log("refused: another Dolly is in this game already");
     return 1;
   }
+  // Gone without a trace, so that it can be loaded again.
+  const auto refuse = [&]() -> DWORD {
+    if (g_log) std::fclose(g_log);
+    g_log = nullptr;
+    if (only) CloseHandle(only);
+    Sleep(500);
+    FreeLibraryAndExitThread(static_cast<HMODULE>(self), 1);
+  };
   QueryPerformanceFrequency(&g_frequency);
   if (!guest::Bind() || !AttachToTitle()) {
     Log("refused: could not attach to the title");
@@ -748,7 +820,7 @@ DWORD WINAPI Main(void* self) {
   Log("attached, %zu script commands", commands.size());
   if (commands.size() != 1521) {
     Log("refused: the title is not the supported disc version");
-    return 1;
+    return refuse();
   }
   dolly::art::Load(GameData());
   Log("menu: the game's letters %s", dolly::art::Letters() ? "read" : "not found, using Windows'");
@@ -760,8 +832,7 @@ DWORD WINAPI Main(void* self) {
   if (!drawing) {
     Log("refused: %s", problem.empty() ? "the game has no window" : problem.c_str());
     window::Remove();
-    overlay::Remove();
-    return 1;
+    return overlay::Remove() ? refuse() : 1;
   }
   if (!input::Install() || !Hook(g_hud_hook, "hud", kDrawHud, DrawHud) || !Hook(g_clock_hook, "clock", kRunTasks, RunTasks) || !Hook(g_draw_hook, "frame", kDrawFrame, DrawFrame)) {
     Log("refused: a hook did not install");

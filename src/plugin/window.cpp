@@ -248,7 +248,8 @@ BOOL CALLBACK FindWindowOf(HWND window, LPARAM out) {
   DWORD pid = 0;
   GetWindowThreadProcessId(window, &pid);
   RECT r{};
-  if (pid != GetCurrentProcessId() || !IsWindowVisible(window) || !GetClientRect(window, &r) || r.right < 200) return TRUE;
+  // Minimised it has no size, and is the game's window all the same.
+  if (pid != GetCurrentProcessId() || !IsWindowVisible(window) || (!IsIconic(window) && (!GetClientRect(window, &r) || r.right < 200))) return TRUE;
   *reinterpret_cast<HWND*>(out) = window;
   return FALSE;
 }

@@ -4,12 +4,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 add_subdirectory(third_party/KinHook EXCLUDE_FROM_ALL)
-add_library(dolly_core STATIC src/core/build_check.cpp src/core/inflate.cpp src/core/keymap.cpp src/core/look.cpp src/core/path.cpp src/core/quality.cpp src/core/shadow_shader.cpp src/core/take.cpp)
+add_library(dolly_core STATIC src/core/build_check.cpp src/core/inflate.cpp src/core/keymap.cpp src/core/look.cpp src/core/path.cpp src/core/quality.cpp src/core/shadow_shader.cpp src/core/body.cpp src/core/cast.cpp src/core/take.cpp)
 target_include_directories(dolly_core PUBLIC src)
 target_link_libraries(dolly_core PUBLIC bcrypt)
 target_compile_options(dolly_core PUBLIC /W4 /wd4324 /utf-8)
 add_library(dolly SHARED 
-  src/plugin/plugin.cpp src/plugin/guest.cpp src/plugin/input.cpp src/plugin/camera.cpp src/plugin/pipe.cpp
+  src/plugin/plugin.cpp src/plugin/body.cpp src/plugin/crowd.cpp src/plugin/guest.cpp src/plugin/input.cpp src/plugin/camera.cpp src/plugin/pipe.cpp
   src/plugin/skater.cpp src/plugin/director.cpp src/plugin/window.cpp src/plugin/overlay.cpp src/plugin/effects.cpp src/plugin/shadows.cpp src/plugin/looks.cpp src/plugin/world.cpp src/plugin/exporter.cpp src/plugin/quality.cpp src/ui/art.cpp src/ui/style.cpp src/ui/rows.cpp src/ui/keys.cpp src/ui/menu.cpp)
 add_library(imgui STATIC third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
   third_party/imgui/imgui_widgets.cpp third_party/imgui/backends/imgui_impl_vulkan.cpp)

@@ -468,6 +468,25 @@ void StepBack(const Stage& s, bool back) {
   }
 }
 
+// Into the Recycle Bin. A take that is open goes from the screen as well; a path or a look stays, and is not saved any more.
+bool Throw(const Stage& s, Shelf& f, const std::string& name) {
+  // A recording that could not be saved is not that file, whatever was open before it.
+  const bool open = !_stricmp(name.c_str(), f.open.c_str()) && (&f != &g_takes || !Unsaved(director::Get(), f));
+  if (!Run(s, std::string("discard ") + f.folder + " " + name)) return false;
+  // Undo can still bring it back, but as something without a file.
+  for (Opened& o : g_opened_files)
+    if (o.shelf == &f && !_stricmp(o.name.c_str(), name.c_str())) o.name.clear(), o.kept.clear();
+  if (open) {
+    f.open.clear();
+    if (&f == &g_takes) Run(s, "play 0"), Run(s, "take close"), g_kept_frames = 0, g_kept_length = -1;
+    else (&f == &g_paths ? g_kept_path : g_kept_look).clear();
+  }
+  f.asked = -2;
+  Say("\"" + name + "\" is in the Recycle Bin.");
+  return g_refresh = true;
+}
+
+constexpr int kThrow = 1 << 20;  // asked about, together with the row
 void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_save) {
   ImGui::PushID(f.word);
   if (GetTickCount64() > f.asked_at + 4000) f.asked = -2;
@@ -517,8 +536,26 @@ void ShelfList(const Stage& s, const director::Status& d, Shelf& f, bool can_sav
     ImGui::PushID(i);
     const bool asked = f.asked == i;
     const bool now = !unsaved && !_stricmp(f.names[i].c_str(), f.open.c_str());
-    const Row r = Strip("open", asked || now);
-    r.list->PushClipRect(r.a, {r.b.x - (asked ? 0 : 92) * g, r.b.y}, true);
+    const bool doomed = f.asked == kThrow + i;
+    Row r = Strip("open", asked || now || doomed);
+    if (doomed) {
+      Label(r, "Delete it? Click again.", kLight);
+      if (r.pressed && sure) Throw(s, f, f.names[i]);
+      ImGui::PopID();
+      continue;
+    }
+    if (!asked) {
+      const float w = Width(kText * g, "Delete") + 20 * g, left = r.b.x - 92 * g - w;
+      const ImVec2 back = ImGui::GetCursorScreenPos();
+      ImGui::SetCursorScreenPos({left, r.a.y});
+      if (ImGui::InvisibleButton("throw", {w, r.b.y - r.a.y})) ask(kThrow + i);
+      const bool over = ImGui::IsItemHovered();
+      ImGui::SetCursorScreenPos(back);
+      ImGui::Dummy({});
+      if (r.hovered || over || now) Write(r.list, left + w / 2, r.middle, kText * g, now ? kLight : over ? kRed : IM_COL32(0, 34, 46, 120), "Delete", Align::Middle);
+      if (over) r.hovered = false;
+    }
+    r.list->PushClipRect(r.a, {r.b.x - (asked ? 0 : 182) * g, r.b.y}, true);
     Label(r, asked ? take ? "The take on screen is not saved. Open anyway?" : "The look on screen is not saved. Open anyway?" : f.names[i].c_str(), asked || now ? kLight : kInk);
     r.list->PopClipRect();
     if (!asked) Write(r.list, r.b.x - kInset * g, r.middle, kText * g, now ? kLight : r.hovered ? kRed : IM_COL32(0, 34, 46, 120), now ? "Opened" : "Open", Align::Right);
@@ -948,19 +985,23 @@ void KeptSign(const Stage& s) {
   const float big = 54 * g, little = 28 * g, star = 27 * g, words = Width(big, "RECORDING SAVED", 1.5f * g), wide = words + 2 * star + 22 * g;
   const float x = std::round((Screen().x - wide) / 2 - (1 - in) * 90 * g), y = std::round(196 * g);
   const float from = x - 74 * g, to = x + wide + 74 * g;
-  PaintLong(list, art::kBlack, {from + 34 * g, y + 22 * g}, {to - 6 * g, y + 82 * g}, IM_COL32(255, 255, 255, 235));
+  PaintLong(list, art::kBlack, {from + 34 * g, y + 22 * g}, {to - 6 * g, y + 122 * g}, IM_COL32(255, 255, 255, 235));
   PaintLong(list, art::kHeader, {from, y - 41 * g}, {to + 60 * g, y + 41 * g}, kRed, 0.1f, 0.6f);
   Paint(list, art::kStar, {x, y - star}, {x + 2 * star, y + star}, kLight);
   Write(list, x + 2 * star + 22 * g, y, big, kLight, "RECORDING SAVED", Align::Left, 1.5f * g);
-  const float line = y + 59 * g, end = x + wide;
-  float at = x + 4 * g;
-  at += Write(list, at, line, little, kLight, g_kept_name) + 18 * g;
-  Write(list, at, line, little, kSkyBlue, Clock(g_kept_seconds));
-  if (const std::string caps = Caps("free-camera"); !caps.empty()) {
-    const float text = Width(little * 0.9f, "TO FILM IT"), keys = Keys(list, 0, 0, little * 0.75f, caps, true);
-    Write(list, end - text, line, little * 0.9f, kGrey, "TO FILM IT");
-    Keys(list, end - text - 9 * g - keys, line, little * 0.75f, caps);
-  }
+  float line = y + 60 * g, at = x + 4 * g;
+  Write(list, at, line, little, kLight, g_kept_name);
+  Write(list, x + wide, line, little, kSkyBlue, Clock(g_kept_seconds), Align::Right);
+  // What can be done with it.
+  line += 40 * g;
+  const auto offer = [&](const char* id, const char* does) {
+    const std::string caps = Caps(id);
+    if (caps.empty()) return;
+    at += Keys(list, at, line, little * 0.75f, caps) + 9 * g;
+    at += Write(list, at, line, little * 0.9f, kGrey, does) + 26 * g;
+  };
+  offer("free-camera", "FILM IT");
+  offer("discard", "DISCARD");
   ImGui::PopStyleVar();
 }
 
@@ -1042,7 +1083,9 @@ bool HasSigns() {
 void Frame(const Stage& s) {
   static bool recording = false;
   const director::Status d = director::Get();
-  if (!std::exchange(recording, d.recording) || d.recording) return;
+  const bool before = std::exchange(recording, d.recording);
+  if (d.recording && !before) g_takes.open.clear(), g_kept_until = 0;
+  if (!before || d.recording) return;
   // However it ended. The rest of Dolly goes away, unless the take is being shown already.
   if (!d.playing) Run(s, "menu 0");
   if (!d.note.empty()) Say(d.note);  // why it ended by itself; closing the menu took that away
@@ -1053,7 +1096,7 @@ void Frame(const Stage& s) {
   g_kept_name[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(g_kept_name[0])));
   g_kept_seconds = d.length;
   g_kept_since = GetTickCount64();
-  g_kept_until = g_kept_since + 4500;
+  g_kept_until = g_kept_since + 7000;
 }
 
 void Do(const Stage& s, std::string_view id, bool repeat) {
@@ -1071,7 +1114,10 @@ void Do(const Stage& s, std::string_view id, bool repeat) {
   if (is("free-camera")) Run(s, s.open ? "menu 0" : "menu 1");
   else if (is("record")) Run(s, d.recording ? "rec 0" : "rec 1");
   else if (is("cinematic")) d.frames || d.path->keys().size() < 2 ? static_cast<void>(Run(s, "cinematic")) : Say("Open or record a take first. [@record]");
-  else if (is("stop")) {
+  else if (is("discard")) {
+    if (GetTickCount64() < g_kept_until && !d.recording) g_kept_until = 0, Throw(s, g_takes, g_kept_name);
+    else if (s.open) Say("FILES has a Delete for every take.");
+  } else if (is("stop")) {
     if (d.recording || d.playing) Run(s, d.recording ? "rec 0" : d.cinematic ? "cinematic" : "play 0");
   } else if (is("pause", "play")) {
     if (d.recording) Say("Stop recording first. [@record]");

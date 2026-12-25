@@ -9,9 +9,12 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 #include "core/path.h"
 #include "core/take.h"
+#include "plugin/crowd.h"
+#include "plugin/guest.h"
 #include "plugin/looks.h"
 #include "plugin/skater.h"
 
@@ -28,6 +31,20 @@ std::string g_note;
 
 camera::Shot ToShot(Vec3 eye, const Basis& view, float fov) { return {eye, ToAngles(view), fov}; }
 
+// The part of town the title says it is in, "Z_Houses" for one.
+constexpr std::uint32_t kPlaceName = 0x82731CB8;
+std::string Place() {
+  char name[33] = {};
+  if (!guest::Read(kPlaceName, name, 32)) return {};
+  const std::string place = name;
+  return std::all_of(place.begin(), place.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == ' '; }) ? place : std::string{};
+}
+std::string Spoken(std::string place) {
+  if (place.rfind("Z_", 0) == 0 || place.rfind("z_", 0) == 0) place.erase(0, 2);
+  std::replace(place.begin(), place.end(), '_', ' ');
+  return place;
+}
+
 bool StartRecording(PPCContext& ctx, std::string& problem) {
   if (g_playing) {
     problem = "Stop playback before recording.";
@@ -36,8 +53,11 @@ bool StartRecording(PPCContext& ctx, std::string& problem) {
   if (!skater::Find(ctx, problem)) return false;
   g_take.Clear();
   g_take.skeleton = skater::Skeleton();
+  g_take.board = skater::Board();
+  g_take.place = Place();
   g_clock = 0;
   g_recording = true;
+  crowd::StartRecording();
   g_note.clear();
   return true;
 }
@@ -53,6 +73,8 @@ bool StartPlayback(PPCContext& ctx, std::string& problem) {
     problem = "This take was recorded with a different skater body.";
     return false;
   }
+  g_take.board = skater::Board();
+  g_take.GuessBoard();
   g_playing = true;
   g_paused = g_cinematic = false;
   g_clock = 0;
@@ -136,6 +158,18 @@ bool FileFor(const char* folder, const std::string& name, std::filesystem::path&
   return true;
 }
 
+// Into the Recycle Bin, so that a slip can be undone.
+bool Discard(const std::filesystem::path& file) {
+  std::wstring from = file.wstring();
+  from.push_back(0);  // a list of one, ended by an empty name
+  SHFILEOPSTRUCTW op{};
+  op.wFunc = FO_DELETE;
+  op.pFrom = from.c_str();
+  op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+  std::error_code error;
+  return !SHFileOperationW(&op) && !op.fAnyOperationsAborted && !std::filesystem::exists(file, error);
+}
+
 bool WriteFile(const std::filesystem::path& file, const std::string& text) {
   std::filesystem::path part = file;
   part += L".part";
@@ -164,7 +198,7 @@ bool SkaterAt(PPCContext& ctx, Vec3& out) {
   std::string problem;
   Pose p;
   if (!skater::Alive() && (wait = (wait + 1) % 30) != 1) return false;
-  if ((!skater::Alive() && !skater::Find(ctx, problem)) || !skater::Read(p)) return false;
+  if ((!skater::Alive() && !skater::Find(ctx, problem)) || !skater::Read(ctx, p)) return false;
   out = p.root();
   return true;
 }
@@ -214,8 +248,11 @@ bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
     else g_recording = false;
   } else if (word == "play") {
     if (!number(n)) problem = "say play 0 or 1";
-    else if (n) ok = StartPlayback(ctx, problem);
-    else g_playing = false;
+    else if (n) {
+      if (ok = StartPlayback(ctx, problem); ok)
+        if (const std::string here = Place(); !g_take.place.empty() && !here.empty() && here != g_take.place)
+          return reply = "note: This take is from " + Spoken(g_take.place) + ", and you are in " + Spoken(here) + ". Go there if the place looks empty.", true;
+    } else g_playing = false;
   } else if (word == "cinematic") {
     // Whoever starts it puts the free camera away, and takes the picture back when it ends.
     if (g_path.keys().size() < 2) problem = "Add two keys or more first, then play them as a cinematic.";
@@ -239,14 +276,27 @@ bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
     float r = 0;
     if (number(r) && r >= -4 && r <= 4) g_rate = r;
     else problem = "rate is -4 to 4";
+  } else if (word == "discard") {
+    in >> sub;
+    std::filesystem::path file;
+    std::error_code none;
+    if (sub != "takes" && sub != "paths" && sub != "looks") problem = "discard takes, paths or looks, and a name";
+    else if (ok = FileFor(sub.c_str(), name(), file, problem); ok && !std::filesystem::exists(file, none)) problem = "There is no such file any more.";
+    else if (ok && !Discard(file)) problem = "It could not be put into the Recycle Bin.";
   } else if (word == "take") {
     in >> sub;
     std::filesystem::path file;
+    if (sub == "close") {
+      if (g_recording) problem = "Stop recording first.";
+      else g_playing = false, g_take.Clear(), crowd::Forget(), g_clock = 0;
+      reply = problem.empty() ? Describe() : "error: " + problem;
+      return true;
+    }
     ok = FileFor("takes", name(), file, problem);
     if (ok && sub == "save") ok = g_take.Save(file, problem);
     else if (ok && sub == "load") {
       if (g_playing || g_recording) problem = "Stop the take before loading another.";
-      else ok = g_take.Load(file, problem);
+      else if (ok = g_take.Load(file, problem); ok) crowd::Forget();
     } else if (ok) problem = "say take save or take load";
   } else if (word == "path") {
     in >> sub;
@@ -335,26 +385,33 @@ bool Command(PPCContext& ctx, const std::string& line, std::string& reply) {
 
 bool WantsPad() { return g_playing; }
 
+bool Watch() {
+  if ((!g_recording && !g_playing) || skater::Alive()) return true;
+  g_recording = g_playing = false;
+  g_note = "The skater is not there any more, so Dolly stopped.";
+  return false;
+}
+
 void BeforeDraw(PPCContext& ctx, const camera::Shot& title, float game_seconds, float real_seconds) {
-  g_shown = false;
-  if ((g_recording || g_playing) && !skater::Alive()) {
-    g_recording = g_playing = false;
-    g_note = "The skater changed, so Dolly stopped.";
-  }
+  PutBack(ctx);
+  Watch();
   if (g_recording && game_seconds > 0) {
     if (g_take.frames()) g_clock += game_seconds;
     Pose p;
-    if (skater::Read(p)) {
+    if (skater::Read(ctx, p) && std::all_of(p.parts.begin(), p.parts.end(), Finite)) {
       p.eye = title.position;
       p.view = ToBasis(title.angles);
       p.fov = title.fov;
       if (!g_take.Add(g_clock, p)) {
         g_recording = false;
         g_note = "Recording stopped: the take is as long as it can be.";
+      } else {
+        crowd::Record(ctx, g_take, g_clock);
       }
     }
   }
   if (!g_playing) {
+    crowd::EndPlaying(ctx);
     camera::Begin(nullptr);
     return;
   }
@@ -374,13 +431,19 @@ void BeforeDraw(PPCContext& ctx, const camera::Shot& title, float game_seconds, 
   if (g_use_path && g_path.Evaluate(g_clock, g_pose.root(), s)) shot = ToShot(s.position, s.basis, s.fov);
   camera::Begin(&shot);
   skater::Show(ctx, g_pose);
+  crowd::Show(ctx, g_take, g_clock);
   g_shown = true;
 }
 
-void AfterDraw(PPCContext& ctx) {
-  camera::End();
-  if (g_shown) skater::PutBack(ctx);
+void AfterDraw(PPCContext&) { camera::End(); }
+
+void PutBack(PPCContext& ctx) {
+  if (std::exchange(g_shown, false)) skater::PutBack(ctx), crowd::PutBack(ctx);
 }
 
-void Leave() { g_recording = g_playing = false; }
+void Leave(PPCContext& ctx) {
+  PutBack(ctx);
+  g_recording = g_playing = false;
+  crowd::EndPlaying(ctx);
+}
 }  // namespace dolly::director
